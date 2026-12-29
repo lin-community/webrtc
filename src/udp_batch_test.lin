@@ -1,0 +1,200 @@
+//! Loopback unit tests for `webrtc` batch RTP/SRTP UDP packet I/O (`WebRtcUdpBatchSocket`),
+//! covering connected `SendBatch`/`RecvBatch`, addressed `SendToBatch`/`RecvFromBatch`,
+//! SRTP batch protect/unprotect, and UDP GSO/GRO capabilities.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.crypto
+import std.net
+import std.testing
+
+fun MakeTestKey16(seed: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(16)
+	var i: I64 = 0
+	for i < 16 {
+		out.Push((seed as I64 + i * 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun MakeTestSalt12(seed: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(12)
+	var i: I64 = 0
+	for i < 12 {
+		out.Push((seed as I64 + i * 11 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestWebRtcBatchUdpSrtpConnectedLoopback(t: ^testing.Test) {
+	let cfg = WebRtcUdpBatchConfig{
+		batchSize: 16
+		maxPacketBytes: 2048
+		readTimeoutMs: 500
+		writeTimeoutMs: 500
+	}
+	var rx = t.AssertOk(WebRtcUdpBatchSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), cfg))
+	defer rx.Close()
+	var tx = t.AssertOk(WebRtcUdpBatchSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), cfg))
+	defer tx.Close()
+
+	let rxAddr = t.AssertOk(rx.LocalAddr())
+	let txAddr = t.AssertOk(tx.LocalAddr())
+	t.AssertOk(tx.Connect(rxAddr))
+	t.AssertOk(rx.Connect(txAddr))
+
+	let key = MakeTestKey16(0x21u8)
+	let salt = MakeTestSalt12(0x43u8)
+	let sendSrtp = box t.AssertOk(SrtpContext.New(.AeadAes128Gcm, key.AsSlice(), salt.AsSlice()))
+	let recvSrtp = box t.AssertOk(SrtpContext.New(.AeadAes128Gcm, key.AsSlice(), salt.AsSlice()))
+
+	let count: I64 = 16
+	let rtpBurst = List[List[U8]].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		rtpBurst.Push(MakeTestRtp((100 + i) as U16, ((i + 1) * 3000) as U32, 0xABCD1234u32, 240, (i + 1) as U8))
+		i += 1
+	}
+	t.Equal(t.AssertOk(tx.SendSrtpRtpBatch(sendSrtp, rtpBurst.AsSlice(), .None)), count)
+
+	let decrypted = List[List[U8]].WithCapacity(count)
+	for decrypted.Len() < count {
+		let got = t.AssertOk(rx.RecvSrtpRtpBatch(recvSrtp, decrypted))
+		t.Assert(got >= 1 && got <= count)
+	}
+	t.Equal(decrypted.Len(), count)
+	i = 0
+	for i < count {
+		t.Assert(crypto.ConstantTimeEq(decrypted[i].AsSlice(), rtpBurst[i].AsSlice()))
+		i += 1
+	}
+}
+
+@Test
+fun TestWebRtcBatchUdpUnconnectedMultiPeerAndSrtpFromBatch(t: ^testing.Test) {
+	let cfg = WebRtcUdpBatchConfig{
+		batchSize: 16
+		maxPacketBytes: 2048
+		readTimeoutMs: 500
+		writeTimeoutMs: 500
+	}
+	var rx = t.AssertOk(WebRtcUdpBatchSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), cfg))
+	defer rx.Close()
+	var txA = t.AssertOk(WebRtcUdpBatchSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), cfg))
+	defer txA.Close()
+	var txB = t.AssertOk(WebRtcUdpBatchSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), cfg))
+	defer txB.Close()
+
+	let rxAddr = t.AssertOk(rx.LocalAddr())
+	let txAStun = t.AssertOk(txA.LocalStunAddr())
+	let txBStun = t.AssertOk(txB.LocalStunAddr())
+	t.Assert(StunAddrToSocketAddr(txAStun).port == txA.Port())
+
+	// 1. Multi-peer raw SendPacketsTo / RecvFromBatch
+	let burstA = List[List[U8]].WithCapacity(5)
+	let burstB = List[List[U8]].WithCapacity(5)
+	var i: I64 = 0
+	for i < 5 {
+		burstA.Push(StringToBytes("peerA-" + FormatI64(i)))
+		burstB.Push(StringToBytes("peerB-" + FormatI64(i)))
+		i += 1
+	}
+	t.Equal(t.AssertOk(txA.SendPacketsTo(burstA.AsSlice(), rxAddr)), 5)
+	t.Equal(t.AssertOk(txB.SendPacketsTo(burstB.AsSlice(), rxAddr)), 5)
+
+	let gotPackets = List[WebRtcUdpRecvPacket].WithCapacity(10)
+	for gotPackets.Len() < 10 {
+		let n = t.AssertOk(rx.RecvFromBatch(gotPackets))
+		t.Assert(n >= 1 && n <= 10)
+	}
+	var countA: I64 = 0
+	var countB: I64 = 0
+	i = 0
+	for i < gotPackets.Len() {
+		let p = gotPackets[i]
+		let s = String.FromBytes(p.data.AsSlice())
+		if p.stunFrom.Eq(txAStun) {
+			t.Assert(StartsWithStr(s, "peerA-"))
+			countA += 1
+		} else if p.stunFrom.Eq(txBStun) {
+			t.Assert(StartsWithStr(s, "peerB-"))
+			countB += 1
+		} else {
+			t.Fail("unexpected sender in RecvFromBatch")
+		}
+		i += 1
+	}
+	t.Equal(countA, 5)
+	t.Equal(countB, 5)
+
+	// 2. Unconnected SRTP SendSrtpRtpBatch + RecvSrtpRtpFromBatch
+	let key = MakeTestKey16(0x55u8)
+	let salt = MakeTestSalt12(0x66u8)
+	let sSend = box t.AssertOk(SrtpContext.New(.AeadAes128Gcm, key.AsSlice(), salt.AsSlice()))
+	let sRecv = box t.AssertOk(SrtpContext.New(.AeadAes128Gcm, key.AsSlice(), salt.AsSlice()))
+	let rtpList = List[List[U8]].WithCapacity(6)
+	i = 0
+	for i < 6 {
+		rtpList.Push(MakeTestRtp((500 + i) as U16, ((i + 1) * 9000) as U32, 0x11223344u32, 160, (i + 10) as U8))
+		i += 1
+	}
+	t.Equal(t.AssertOk(txA.SendSrtpRtpBatch(sSend, rtpList.AsSlice(), .Some(rxAddr))), 6)
+	let decFrom = List[WebRtcUdpRecvPacket].WithCapacity(6)
+	for decFrom.Len() < 6 {
+		let n = t.AssertOk(rx.RecvSrtpRtpFromBatch(sRecv, decFrom))
+		t.Assert(n >= 1 && n <= 6)
+	}
+	t.Equal(decFrom.Len(), 6)
+	i = 0
+	for i < 6 {
+		t.Assert(decFrom[i].stunFrom.Eq(txAStun))
+		t.Assert(crypto.ConstantTimeEq(decFrom[i].data.AsSlice(), rtpList[i].AsSlice()))
+		i += 1
+	}
+}
+
+@Test
+fun TestWebRtcBatchUdpCapabilitiesGsoGroAndTimeout(t: ^testing.Test) {
+	let cfg = WebRtcUdpBatchConfig{
+		batchSize: 8
+		maxPacketBytes: 1500
+		readTimeoutMs: 60
+		writeTimeoutMs: 100
+	}
+	var sock = t.AssertOk(WebRtcUdpBatchSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), cfg))
+	defer sock.Close()
+
+	let caps = t.AssertOk(sock.Capabilities())
+	let expectBatch = BuildTarget.OS == .Linux || BuildTarget.OS == .Android || BuildTarget.OS == .Ohos
+	t.Equal(caps.batchSyscall, expectBatch)
+
+	// Out-of-range GSO must fail
+	t.Assert(sock.SetUdpGsoSegmentSize(-1).IsErr())
+	t.Assert(sock.SetUdpGsoSegmentSize(65536).IsErr())
+	if caps.gso {
+		t.AssertOk(sock.SetUdpGsoSegmentSize(1200))
+		t.Equal(t.AssertOk(sock.UdpGsoSegmentSize()), 1200)
+		t.AssertOk(sock.SetUdpGsoSegmentSize(0))
+		t.Equal(t.AssertOk(sock.UdpGsoSegmentSize()), 0)
+	} else {
+		t.Assert(sock.SetUdpGsoSegmentSize(1200).IsErr())
+	}
+	if caps.gro {
+		t.AssertOk(sock.SetUdpGro(true))
+		t.Equal(t.AssertOk(sock.UdpGro()), true)
+		t.AssertOk(sock.SetUdpGro(false))
+		t.Equal(t.AssertOk(sock.UdpGro()), false)
+	} else {
+		t.Assert(sock.SetUdpGro(true).IsErr())
+	}
+
+	// Empty batch send returns 0; empty receive times out cleanly returning 0
+	let emptySlices: List[Slice[U8]] = []
+	t.Equal(t.AssertOk(sock.SendBatch(emptySlices.AsSlice())), 0)
+	let out: List[WebRtcUdpRecvPacket] = []
+	t.Equal(t.AssertOk(sock.RecvFromBatch(out)), 0)
+	t.Equal(out.Len(), 0)
+}

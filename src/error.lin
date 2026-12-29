@@ -22,6 +22,7 @@ pub enum WebRtcErrorKind {
 	Unauthorized
 	PreconditionFailed
 	UnsupportedMediaType
+	IoError
 }
 
 /// Unified error type returned by `webrtc` APIs.

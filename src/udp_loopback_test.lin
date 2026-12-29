@@ -5,13 +5,6 @@ import std.net
 import std.testing
 import std.time
 
-fun SocketAddrToStunAddr(sa: net.SocketAddr) -> StunAddr {
-	match sa.ip {
-		.V4(octets) => .V4(octets, sa.port)
-		.V6(octets) => .V6(octets, sa.port)
-	}
-}
-
 @Test
 fun TestLiveUdpLoopbackIceDtlsSrtpRoundtrip(t: ^testing.Test) {
 	var srvSock = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
