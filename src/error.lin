@@ -1,0 +1,340 @@
+//! Error types and overflow-safe binary/string helpers for `webrtc-lite`.
+//! 100% safe pure Lin: memory-safe, zero FFI.
+
+/// Categorized error kinds for all WebRTC-Lite subsystems.
+pub enum WebRtcErrorKind {
+	InvalidInput
+	TruncatedPacket
+	PacketTooLarge
+	InvalidVersion
+	AuthFailed
+	ReplayDetected
+	FingerprintMismatch
+	InvalidCookie
+	RoleConflict
+	RateLimited
+	InvalidSdp
+	InvalidState
+	UnsupportedProfile
+	CryptoFailed
+	FecFailed
+	NotFound
+	Unauthorized
+	PreconditionFailed
+	UnsupportedMediaType
+}
+
+/// Unified error type returned by `webrtc-lite` APIs.
+pub struct WebRtcError {
+	pub kind: WebRtcErrorKind
+	pub message: String
+}
+
+def WebRtcError {
+	pub fun New(kind: WebRtcErrorKind, message: String) -> WebRtcError {
+		WebRtcError{ kind: kind; message: message }
+	}
+}
+
+def WebRtcError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Shorthand constructor for `WebRtcError`.
+pub fun NewWebRtcError(kind: WebRtcErrorKind, message: String) -> WebRtcError {
+	WebRtcError{ kind: kind; message: message }
+}
+
+/// Overflow-safe bounds check verifying `[offset .. offset + need)` lies within `totalLen`.
+@Inline
+pub fun HasBytes(totalLen: I64, offset: I64, need: I64) -> Bool {
+	offset >= 0 && need >= 0 && offset <= totalLen && totalLen - offset >= need
+}
+
+/// Reads a big-endian `U16` at `off` (caller must verify `HasBytes(buf.Len(), off, 2)`).
+@Inline
+pub fun ReadU16Be(buf: Slice[U8], off: I64) -> U16 {
+	((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)
+}
+
+/// Reads a big-endian `U32` at `off` (caller must verify `HasBytes(buf.Len(), off, 4)`).
+@Inline
+pub fun ReadU32Be(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+/// Reads a big-endian 24-bit unsigned integer into `U32`.
+@Inline
+pub fun ReadU24Be(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 16u32) | ((buf[off + 1] as U32) << 8u32) | (buf[off + 2] as U32)
+}
+
+/// Reads a big-endian 48-bit unsigned integer into `U64`.
+@Inline
+pub fun ReadU48Be(buf: Slice[U8], off: I64) -> U64 {
+	((buf[off] as U64) << 40u64) | ((buf[off + 1] as U64) << 32u64) |
+		((buf[off + 2] as U64) << 24u64) | ((buf[off + 3] as U64) << 16u64) |
+		((buf[off + 4] as U64) << 8u64) | (buf[off + 5] as U64)
+}
+
+/// Reads a big-endian `U64` at `off`.
+@Inline
+pub fun ReadU64Be(buf: Slice[U8], off: I64) -> U64 {
+	((ReadU32Be(buf, off) as U64) << 32u64) | (ReadU32Be(buf, off + 4) as U64)
+}
+
+/// Appends a big-endian `U16` to `out`.
+@Inline
+pub fun PushU16Be(out: List[U8], v: U16) {
+	out.Push(((v >> 8u16) & 0xFFu16) as U8)
+	out.Push((v & 0xFFu16) as U8)
+}
+
+/// Appends a big-endian 24-bit integer to `out`.
+@Inline
+pub fun PushU24Be(out: List[U8], v: U32) {
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
+}
+
+/// Appends a big-endian `U32` to `out`.
+@Inline
+pub fun PushU32Be(out: List[U8], v: U32) {
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
+}
+
+/// Appends a big-endian 48-bit integer to `out`.
+@Inline
+pub fun PushU48Be(out: List[U8], v: U64) {
+	out.Push(((v >> 40u64) & 0xFFu64) as U8)
+	out.Push(((v >> 32u64) & 0xFFu64) as U8)
+	out.Push(((v >> 24u64) & 0xFFu64) as U8)
+	out.Push(((v >> 16u64) & 0xFFu64) as U8)
+	out.Push(((v >> 8u64) & 0xFFu64) as U8)
+	out.Push((v & 0xFFu64) as U8)
+}
+
+/// Appends a big-endian `U64` to `out`.
+@Inline
+pub fun PushU64Be(out: List[U8], v: U64) {
+	PushU32Be(out, (v >> 32u64) as U32)
+	PushU32Be(out, (v & 0xFFFFFFFFu64) as U32)
+}
+
+/// Writes a big-endian `U16` into `dst[off..off+2]`.
+@Inline
+pub fun PutU16Be(dst: Slice[U8], off: I64, v: U16) {
+	dst[off] = ((v >> 8u16) & 0xFFu16) as U8
+	dst[off + 1] = (v & 0xFFu16) as U8
+}
+
+/// Writes a big-endian `U32` into `dst[off..off+4]`.
+@Inline
+pub fun PutU32Be(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = ((v >> 24u32) & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 3] = (v & 0xFFu32) as U8
+}
+
+/// Allocates a zero-filled `List[U8]` of length `n`.
+pub fun MakeZeroBytes(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+/// Clones a byte slice into a new `List[U8]`.
+pub fun CloneBytes(src: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	out.AppendSlice(src)
+	out
+}
+
+/// Converts a `String` to a freshly owned `List[U8]`.
+pub fun StringToBytes(s: String) -> List[U8] {
+	CloneBytes(s.Bytes())
+}
+
+/// Parses a non-negative decimal integer from `s` within `[0, maxVal]`.
+pub fun ParseDecimalU64(s: String, maxVal: U64) -> ?U64 {
+	let n = s.Len()
+	if n == 0 || n > 20 {
+		return .None
+	}
+	var acc: U64 = 0u64
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as U64
+		if acc > (maxVal - d) / 10u64 {
+			return .None
+		}
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Formats a `U64` as decimal ASCII.
+pub fun FormatU64(v: U64) -> String {
+	if v == 0u64 {
+		return "0"
+	}
+	var digits: Array[U8, 24] = Array.Zero()
+	var n: I64 = 0
+	var cur = v
+	for cur > 0u64 {
+		digits[n] = (b'0' as U64 + cur % 10u64) as U8
+		cur = cur / 10u64
+		n += 1
+	}
+	let out = List[U8].WithCapacity(n)
+	var i = n - 1
+	for i >= 0 {
+		out.Push(digits[i])
+		i -= 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+/// Formats a `U32` as decimal ASCII.
+pub fun FormatU32(v: U32) -> String {
+	FormatU64(v as U64)
+}
+
+/// Formats an `I64` as decimal ASCII.
+pub fun FormatI64(v: I64) -> String {
+	if v < 0 {
+		let mag = if v == -9223372036854775807 - 1 {
+			return "-9223372036854775808"
+		} else {
+			-v as U64
+		}
+		return "-" + FormatU64(mag)
+	}
+	FormatU64(v as U64)
+}
+
+/// Formats a slice as lowercase hexadecimal ASCII.
+pub fun BytesToLowerHex(data: Slice[U8]) -> String {
+	let hex = "0123456789abcdef"
+	let out = List[U8].WithCapacity(data.Len() * 2)
+	var i: I64 = 0
+	for i < data.Len() {
+		let b = data[i]
+		out.Push(hex.ByteAt(((b >> 4u8) & 0x0Fu8) as I64))
+		out.Push(hex.ByteAt((b & 0x0Fu8) as I64))
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+/// Trims leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`).
+pub fun TrimAscii(s: String) -> String {
+	var start: I64 = 0
+	var end = s.Len()
+	for start < end {
+		let b = s.ByteAt(start)
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			start += 1
+		} else {
+			break
+		}
+	}
+	for end > start {
+		let b = s.ByteAt(end - 1)
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	s.Slice(start, end)
+}
+
+/// ASCII case-insensitive equality check.
+pub fun EqAsciiIgnoreCase(a: String, b: String) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		var ca = a.ByteAt(i)
+		var cb = b.ByteAt(i)
+		if ca >= b'A' && ca <= b'Z' {
+			ca = ca + 32u8
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb = cb + 32u8
+		}
+		if ca != cb {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns true if `s` starts with `prefix`.
+pub fun StartsWithStr(s: String, prefix: String) -> Bool {
+	let plen = prefix.Len()
+	if s.Len() < plen {
+		return false
+	}
+	var i: I64 = 0
+	for i < plen {
+		if s.ByteAt(i) != prefix.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Finds the first occurrence of ASCII byte `ch` starting from `fromIdx`, or `-1`.
+pub fun IndexByteFrom(s: String, ch: U8, fromIdx: I64) -> I64 {
+	var i = if fromIdx < 0 { 0 } else { fromIdx }
+	let n = s.Len()
+	for i < n {
+		if s.ByteAt(i) == ch {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Splits `s` by a single ASCII space `b' '`, omitting empty segments.
+pub fun SplitSpaces(s: String) -> List[String] {
+	let out: List[String] = []
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		for i < n && (s.ByteAt(i) == b' ' || s.ByteAt(i) == b'\t') {
+			i += 1
+		}
+		let start = i
+		for i < n && s.ByteAt(i) != b' ' && s.ByteAt(i) != b'\t' {
+			i += 1
+		}
+		if i > start {
+			out.Push(s.Slice(start, i))
+		}
+	}
+	out
+}

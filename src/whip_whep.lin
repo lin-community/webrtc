@@ -1,0 +1,468 @@
+//! Sans-IO WHIP (RFC 9725) & WHEP HTTP session manager with constant-time
+//! Bearer authentication, `Location`/`ETag` resource management, Trickle ICE
+//! `PATCH` (`application/trickle-ice-sdpfrag`), and integrated ICE/DTLS/SRTP/SFU
+//! packet demultiplexing.
+
+import std.crypto
+
+/// Sans-IO HTTP request passed to `WhipWhepServer.HandleHttp`.
+pub struct WhipHttpRequest {
+	pub method: String
+	pub path: String
+	pub authorization: String
+	pub contentType: String
+	pub ifMatch: String
+	pub body: String
+}
+
+/// Sans-IO HTTP response produced by `WhipWhepServer.HandleHttp`.
+pub struct WhipHttpResponse {
+	pub status: I64
+	pub reason: String
+	pub contentType: String
+	pub location: String
+	pub etag: String
+	pub body: String
+}
+
+/// Role of a managed WHIP/WHEP session.
+pub enum SessionRole {
+	WhipPublisher
+	WhepSubscriber
+}
+
+/// Per-session ICE + DTLS + SFU binding state managed by `WhipWhepServer`.
+pub struct WhipWhepSession {
+	pub id: String
+	pub trackId: String
+	pub role: SessionRole
+	pub etag: String
+	pub ice: IceLiteAgent
+	pub dtls: DtlsTransport
+	pub srtpReady: Bool
+	pub assignedSsrc: U32
+	pub remoteSsrc: U32
+}
+
+/// Server configuration for `WhipWhepServer`.
+pub struct WhipWhepConfig {
+	pub bearerToken: String
+	pub iceAddr: StunAddr
+	pub identity: DtlsIdentity
+	pub cookieSecret: Array[U8, 32]
+	pub preferredProfile: SrtpProfile
+	pub maxSessions: I64
+}
+
+/// Result of feeding a single UDP datagram into a WHIP/WHEP session via RFC 7983 demux.
+pub struct UdpDemuxResult {
+	pub repliesToSender: List[List[U8]]
+	pub sfuFanout: List[SfuFanoutPacket]
+	pub publisherFeedback: ?List[U8]
+}
+
+/// Sans-IO WHIP & WHEP session manager backed by `IceLiteAgent`, `DtlsTransport`, and `SfuRouter`.
+pub struct WhipWhepServer {
+	pub config: WhipWhepConfig
+	pub sessions: List[WhipWhepSession]
+	pub sfu: SfuRouter
+	nextSessionNum: U64
+	nextSsrc: U32
+}
+
+fun MakeHttpError(status: I64, reason: String, msg: String) -> WhipHttpResponse {
+	WhipHttpResponse{
+		status: status
+		reason: reason
+		contentType: "text/plain"
+		location: ""
+		etag: ""
+		body: msg
+	}
+}
+
+/// Constant-time check for `Authorization: Bearer <token>`.
+fun VerifyBearerToken(authHeader: String, expectedToken: String) -> Bool {
+	if expectedToken.Len() == 0 {
+		return true
+	}
+	let prefix = "Bearer "
+	if !StartsWithStr(authHeader, prefix) {
+		return false
+	}
+	let provided = authHeader.Slice(prefix.Len(), authHeader.Len())
+	crypto.ConstantTimeEq(provided.Bytes(), expectedToken.Bytes())
+}
+
+/// Extracts media-type token before optional `; charset=...` parameter.
+fun NormalizeMediaType(ct: String) -> String {
+	let semi = IndexByteFrom(ct, b';', 0)
+	let raw = if semi >= 0 { ct.Slice(0, semi) } else { ct }
+	TrimAscii(raw)
+}
+
+fun DeriveDeterministicCred(secret: Array[U8, 32], label: String, seq: U64, byteLen: I64) -> String {
+	let msg = label + ":" + FormatU64(seq)
+	let h = crypto.HmacSha256(secret.AsSlice(), msg.Bytes())
+	let hex = BytesToLowerHex(h.AsSlice())
+	let take = if byteLen < hex.Len() {
+		byteLen
+	} else {
+		hex.Len()
+	}
+	hex.Slice(0, take)
+}
+
+fun ExtractFirstSsrc(sess: SdpSession) -> U32 {
+	var i: I64 = 0
+	for i < sess.medias.Len() {
+		if sess.medias[i].ssrcs.Len() > 0 {
+			return sess.medias[i].ssrcs[0].ssrc
+		}
+		i += 1
+	}
+	0x10000001u32
+}
+
+def WhipWhepServer {
+	/// Creates a new Sans-IO WHIP/WHEP server.
+	pub fun New(config: WhipWhepConfig) -> WhipWhepServer {
+		WhipWhepServer{
+			config: config
+			sessions: []
+			sfu: SfuRouter.New()
+			nextSessionNum: 1u64
+			nextSsrc: 0x50000001u32
+		}
+	}
+
+	fun FindSessionIdx(self, sessionId: String) -> I64 {
+		var i: I64 = 0
+		for i < self.sessions.Len() {
+			if self.sessions[i].id == sessionId {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	/// Routes a Sans-IO WHIP/WHEP HTTP request (`POST /whip`, `DELETE /whip/<id>`,
+	/// `POST /whep`, `PATCH /whep/<id>`, `DELETE /whep/<id>`, plus `PATCH /whip/<id>`).
+	pub fun HandleHttp(var self, req: WhipHttpRequest) -> WhipHttpResponse {
+		if !VerifyBearerToken(req.authorization, self.config.bearerToken) {
+			return MakeHttpError(401, "Unauthorized", "missing or invalid bearer token")
+		}
+
+		if req.method == "POST" && (req.path == "/whip" || StartsWithStr(req.path, "/whip/")) {
+			let trackId = if req.path.Len() > 6 {
+				req.path.Slice(6, req.path.Len())
+			} else {
+				"default"
+			}
+			return self.HandleCreateSession(.WhipPublisher, trackId, req)
+		}
+
+		if req.method == "POST" && (req.path == "/whep" || StartsWithStr(req.path, "/whep/")) {
+			let trackId = if req.path.Len() > 6 {
+				req.path.Slice(6, req.path.Len())
+			} else {
+				"default"
+			}
+			return self.HandleCreateSession(.WhepSubscriber, trackId, req)
+		}
+
+		if req.method == "PATCH" && (StartsWithStr(req.path, "/whep/") || StartsWithStr(req.path, "/whip/")) {
+			let sessionId = req.path.Slice(6, req.path.Len())
+			return self.HandlePatchTrickleIce(sessionId, req)
+		}
+
+		if req.method == "DELETE" && (StartsWithStr(req.path, "/whip/") || StartsWithStr(req.path, "/whep/")) {
+			let sessionId = req.path.Slice(6, req.path.Len())
+			return self.HandleDeleteSession(sessionId)
+		}
+
+		MakeHttpError(404, "Not Found", "unknown WHIP/WHEP endpoint")
+	}
+
+	fun HandleCreateSession(var self, role: SessionRole, trackId: String, req: WhipHttpRequest) -> WhipHttpResponse {
+		let ct = NormalizeMediaType(req.contentType)
+		if !EqAsciiIgnoreCase(ct, "application/sdp") {
+			return MakeHttpError(415, "Unsupported Media Type", "expected Content-Type: application/sdp")
+		}
+		if self.sessions.Len() >= self.config.maxSessions {
+			return MakeHttpError(503, "Service Unavailable", "max session limit reached")
+		}
+
+		let offer = match ParseSdp(req.body) {
+			.Ok(s) => s
+			.Err(e) => return MakeHttpError(400, "Bad Request", e.ToString())
+		}
+		if offer.medias.Len() == 0 {
+			return MakeHttpError(400, "Bad Request", "offer missing media descriptions")
+		}
+
+		let seqNum = self.nextSessionNum
+		self.nextSessionNum += 1u64
+		let prefix = match role {
+			.WhipPublisher => "pub-"
+			.WhepSubscriber => "sub-"
+		}
+		let sessionId = prefix + FormatU64(seqNum)
+		let etag = "\"" + DeriveDeterministicCred(self.config.cookieSecret, "etag", seqNum, 16) + "\""
+		let localUfrag = DeriveDeterministicCred(self.config.cookieSecret, "ufrag", seqNum, 8)
+		let localPwd = DeriveDeterministicCred(self.config.cookieSecret, "pwd", seqNum, 24)
+		let remUfrag = offer.EffectiveIceUfrag(0)
+		let remPwd = offer.EffectiveIcePwd(0)
+		let remFp = offer.EffectiveFingerprint(0)
+
+		let hostCand = IceCandidate.HostUdp("1", self.config.iceAddr)
+		let cands: List[IceCandidate] = [hostCand]
+		let forcedDir = match role {
+			.WhipPublisher => SdpDirection.RecvOnly
+			.WhepSubscriber => SdpDirection.SendOnly
+		}
+		let outSsrc = self.nextSsrc
+		self.nextSsrc += 1u32
+
+		let ansCfg = SdpAnswerConfig{
+			sessionId: FormatU64(1000000u64 + seqNum)
+			localUfrag: localUfrag
+			localPwd: localPwd
+			fingerprintSha256: self.config.identity.fingerprintSha256
+			localCandidates: cands
+			preferPassiveSetup: true
+			forcedDirection: .Some(forcedDir)
+			localSsrc: match role {
+				.WhipPublisher => .None
+				.WhepSubscriber => .Some(outSsrc)
+			}
+			localCname: sessionId
+		}
+		let ansSdp = match BuildIceLiteAnswer(offer, ansCfg) {
+			.Ok(a) => a
+			.Err(e) => return MakeHttpError(400, "Bad Request", e.ToString())
+		}
+
+		let ice = match IceLiteAgent.New(localUfrag, localPwd, remUfrag, remPwd, cands) {
+			.Ok(a) => a
+			.Err(e) => return MakeHttpError(500, "Internal Server Error", e.ToString())
+		}
+
+		let dtlsSeed = crypto.HmacSha256(self.config.cookieSecret.AsSlice(), ("dtls-seed:" + sessionId).Bytes())
+		let profiles: List[U16] = match self.config.preferredProfile {
+			.AeadAes128Gcm => [SRTP_PROFILE_AEAD_AES_128_GCM, SRTP_PROFILE_AES128_CM_HMAC_SHA1_80]
+			.Aes128CmHmacSha1_80 => [
+				SRTP_PROFILE_AES128_CM_HMAC_SHA1_80,
+				SRTP_PROFILE_AEAD_AES_128_GCM,
+			]
+		}
+		let dtls = match DtlsTransport.New(
+			.Server,
+			self.config.identity,
+			dtlsSeed,
+			.Some(remFp.value),
+			profiles,
+			self.config.cookieSecret,
+			sessionId.Bytes(),
+		) {
+			.Ok(d) => d
+			.Err(e) => return MakeHttpError(400, "Bad Request", e.ToString())
+		}
+
+		let remoteSsrc = ExtractFirstSsrc(offer)
+		self.sessions.Push(WhipWhepSession{
+			id: sessionId
+			trackId: trackId
+			role: role
+			etag: etag
+			ice: ice
+			dtls: dtls
+			srtpReady: false
+			assignedSsrc: outSsrc
+			remoteSsrc: remoteSsrc
+		})
+
+		let locPrefix = match role {
+			.WhipPublisher => "/whip/"
+			.WhepSubscriber => "/whep/"
+		}
+		WhipHttpResponse{
+			status: 201
+			reason: "Created"
+			contentType: "application/sdp"
+			location: locPrefix + sessionId
+			etag: etag
+			body: SerializeSdp(ansSdp)
+		}
+	}
+
+	fun HandlePatchTrickleIce(var self, sessionId: String, req: WhipHttpRequest) -> WhipHttpResponse {
+		let idx = self.FindSessionIdx(sessionId)
+		if idx < 0 {
+			return MakeHttpError(404, "Not Found", "session not found")
+		}
+		let ct = NormalizeMediaType(req.contentType)
+		if !EqAsciiIgnoreCase(ct, "application/trickle-ice-sdpfrag") {
+			return MakeHttpError(415, "Unsupported Media Type", "expected application/trickle-ice-sdpfrag")
+		}
+		if req.ifMatch.Len() > 0 && req.ifMatch != "*" && req.ifMatch != self.sessions[idx].etag {
+			return MakeHttpError(412, "Precondition Failed", "ETag mismatch")
+		}
+
+		// Parse candidate lines out of trickle-ice-sdpfrag body
+		let raw = req.body
+		let n = raw.Len()
+		var pos: I64 = 0
+		for pos < n {
+			var end = pos
+			for end < n && raw.ByteAt(end) != b'\n' {
+				end += 1
+			}
+			var lineEnd = end
+			if lineEnd > pos && raw.ByteAt(lineEnd - 1) == b'\r' {
+				lineEnd -= 1
+			}
+			let line = TrimAscii(raw.Slice(pos, lineEnd))
+			pos = if end < n { end + 1 } else { n }
+			if StartsWithStr(line, "a=candidate:") {
+				let cand = TrimAscii(line.Slice(12, line.Len()))
+				match self.sessions[idx].ice.AddRemoteCandidate(cand) {
+					.Ok(_) => {}
+					.Err(e) => return MakeHttpError(429, "Too Many Requests", e.ToString())
+				}
+			}
+		}
+
+		WhipHttpResponse{
+			status: 204
+			reason: "No Content"
+			contentType: ""
+			location: ""
+			etag: self.sessions[idx].etag
+			body: ""
+		}
+	}
+
+	fun HandleDeleteSession(var self, sessionId: String) -> WhipHttpResponse {
+		let idx = self.FindSessionIdx(sessionId)
+		if idx < 0 {
+			return MakeHttpError(404, "Not Found", "session not found")
+		}
+		let role = self.sessions[idx].role
+		let trackId = self.sessions[idx].trackId
+		self.sessions[idx].dtls.Zeroize()
+		match role {
+			.WhipPublisher => {
+				_ = self.sfu.RemoveTrack(trackId)
+			}
+			.WhepSubscriber => {
+				_ = self.sfu.RemoveSubscriber(sessionId)
+			}
+		}
+		let last = self.sessions.Len() - 1
+		if idx != last {
+			self.sessions[idx] = self.sessions[last]
+		}
+		_ = self.sessions.Pop()
+
+		WhipHttpResponse{
+			status: 200
+			reason: "OK"
+			contentType: "text/plain"
+			location: ""
+			etag: ""
+			body: "deleted"
+		}
+	}
+
+	/// Feeds an inbound UDP datagram for `sessionId` through RFC 7983 demultiplexing:
+	/// - STUN -> ICE-Lite connectivity check & nomination
+	/// - DTLS -> DTLS handshake; upon completion exports RFC 5764 SRTP keys and registers with SFU
+	/// - SRTP / SRTCP -> SFU fanout or NACK/PLI/FIR feedback handling
+	pub fun ProcessUdpPacket(
+		var self,
+		sessionId: String,
+		pkt: Slice[U8],
+		peer: StunAddr,
+	) -> UdpDemuxResult ! WebRtcError {
+		let idx = self.FindSessionIdx(sessionId)
+		if idx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "whip-whep: unknown session id"))
+		}
+
+		// 1. STUN (RFC 7983: 0..=3)
+		if IsStunPacket(pkt) {
+			let resp = try self.sessions[idx].ice.HandleBindingRequest(pkt, peer)
+			return .Ok(UdpDemuxResult{ repliesToSender: [resp]; sfuFanout: []; publisherFeedback: .None })
+		}
+
+		// 2. DTLS (RFC 7983: 20..=63)
+		if IsDtlsPacket(pkt) {
+			if !self.sessions[idx].ice.IsPeerVerified(peer) {
+				return .Err(NewWebRtcError(.Unauthorized, "whip-whep: DTLS rejected before ICE address verification"))
+			}
+			let dtlsReplies = try self.sessions[idx].dtls.HandleDatagram(pkt)
+			if self.sessions[idx].dtls.IsConnected() && !self.sessions[idx].srtpReady {
+				let exported = try self.sessions[idx].dtls.ExportSrtpKeyingMaterial()
+				let prof = try SrtpProfile.FromDtlsId(exported.profile)
+				// Server receives with clientMasterKey/Salt, sends with serverMasterKey/Salt.
+				let recvCtx = try SrtpContext.New(
+					prof,
+					exported.clientMasterKey.AsSlice(),
+					exported.clientMasterSalt.AsSlice(),
+				)
+				let sendCtx = try SrtpContext.New(
+					prof,
+					exported.serverMasterKey.AsSlice(),
+					exported.serverMasterSalt.AsSlice(),
+				)
+				let trackId = self.sessions[idx].trackId
+				match self.sessions[idx].role {
+					.WhipPublisher => {
+						try self.sfu.AddTrack(trackId, sessionId, self.sessions[idx].remoteSsrc, recvCtx, sendCtx)
+					}
+					.WhepSubscriber => {
+						try self.sfu.AddSubscriber(trackId, sessionId, self.sessions[idx].assignedSsrc, sendCtx, recvCtx)
+					}
+				}
+				self.sessions[idx].srtpReady = true
+			}
+			return .Ok(UdpDemuxResult{
+				repliesToSender: dtlsReplies
+				sfuFanout: []
+				publisherFeedback: .None
+			})
+		}
+
+		// 3. SRTP / SRTCP (RFC 7983: 128..=191)
+		if IsRtpOrRtcpPacket(pkt) {
+			if !self.sessions[idx].srtpReady {
+				return .Err(NewWebRtcError(.InvalidState, "whip-whep: SRTP received before DTLS-SRTP ready"))
+			}
+			let trackId = self.sessions[idx].trackId
+			match self.sessions[idx].role {
+				.WhipPublisher => {
+					if IsRtcpPacket(pkt) {
+						return .Ok(UdpDemuxResult{ repliesToSender: []; sfuFanout: []; publisherFeedback: .None })
+					}
+					let fanout = try self.sfu.IngestPublisherSrtp(trackId, pkt)
+					return .Ok(UdpDemuxResult{ repliesToSender: []; sfuFanout: fanout; publisherFeedback: .None })
+				}
+				.WhepSubscriber => {
+					if IsRtcpPacket(pkt) {
+						let act = try self.sfu.HandleSubscriberSrtcp(trackId, sessionId, pkt)
+						return .Ok(UdpDemuxResult{
+							repliesToSender: act.retransmitSrtpPackets
+							sfuFanout: []
+							publisherFeedback: act.publisherFeedbackSrtcp
+						})
+					}
+					return .Ok(UdpDemuxResult{ repliesToSender: []; sfuFanout: []; publisherFeedback: .None })
+				}
+			}
+		}
+
+		.Err(NewWebRtcError(.InvalidInput, "whip-whep: unrecognized UDP datagram multiplexing byte"))
+	}
+}

@@ -1,0 +1,648 @@
+//! RFC 3550 RTP header codec, RFC 4585 / RFC 5104 RTCP feedback (Generic NACK,
+//! PLI, FIR), bounded retransmission ring buffer, `erasure`-backed RS-FEC media
+//! group recovery, and 1-to-N SFU track fanout router.
+
+import erasure
+
+/// RTCP packet types (RFC 3550 / RFC 4585).
+pub const RTCP_PT_SR: U8 = 200u8
+pub const RTCP_PT_RR: U8 = 201u8
+pub const RTCP_PT_SDES: U8 = 202u8
+pub const RTCP_PT_BYE: U8 = 203u8
+pub const RTCP_PT_RTPFB: U8 = 205u8
+pub const RTCP_PT_PSFB: U8 = 206u8
+
+/// RTCP feedback format numbers (FMT).
+pub const RTCP_FMT_NACK: U8 = 1u8
+pub const RTCP_FMT_PLI: U8 = 1u8
+pub const RTCP_FMT_FIR: U8 = 4u8
+
+/// RFC 7983 / RFC 5761 predicate distinguishing RTP vs RTCP packets (`first byte in 128..=191`).
+pub fun IsRtpOrRtcpPacket(data: Slice[U8]) -> Bool {
+	data.Len() >= 8 && data[0] >= 128u8 && data[0] <= 191u8
+}
+
+/// RFC 5761 §4 predicate identifying RTCP packets on an `rtcp-mux` socket.
+pub fun IsRtcpPacket(data: Slice[U8]) -> Bool {
+	if data.Len() < 8 || data[0] < 128u8 || data[0] > 191u8 {
+		return false
+	}
+	let pt = data[1]
+	pt >= 192u8 && pt <= 223u8
+}
+
+// --- Minimal Strict RTP Packet Builder/Parser ---
+
+/// Parsed RFC 3550 RTP packet fields.
+pub struct RtpPacket {
+	pub marker: Bool
+	pub payloadType: U8
+	pub seq: U16
+	pub timestamp: U32
+	pub ssrc: U32
+	pub payload: List[U8]
+}
+
+/// Encodes a standard 12-byte-header RFC 3550 RTP packet.
+pub fun EncodeRtpPacket(pkt: RtpPacket) -> List[U8] {
+	let out = List[U8].WithCapacity(12 + pkt.payload.Len())
+	out.Push(0x80u8)
+	let b1 = (if pkt.marker { 0x80u8 } else { 0u8 }) | (pkt.payloadType & 0x7Fu8)
+	out.Push(b1)
+	PushU16Be(out, pkt.seq)
+	PushU32Be(out, pkt.timestamp)
+	PushU32Be(out, pkt.ssrc)
+	out.AppendSlice(pkt.payload.AsSlice())
+	out
+}
+
+/// Parses an RFC 3550 RTP packet (supporting CSRC and header extensions).
+pub fun DecodeRtpPacket(buf: Slice[U8]) -> RtpPacket ! WebRtcError {
+	let hdrLen = try ComputeRtpHeaderLen(buf)
+	let marker = ((buf[1] >> 7u8) & 1u8) != 0u8
+	let pt = buf[1] & 0x7Fu8
+	let seq = ReadU16Be(buf, 2)
+	let ts = ReadU32Be(buf, 4)
+	let ssrc = ReadU32Be(buf, 8)
+	.Ok(RtpPacket{
+		marker: marker
+		payloadType: pt
+		seq: seq
+		timestamp: ts
+		ssrc: ssrc
+		payload: CloneBytes(buf[hdrLen..buf.Len()])
+	})
+}
+
+// --- RFC 4585 RTCP Generic NACK (PT=205, FMT=1) ---
+
+/// Single 32-bit Generic NACK FCI entry (`PID` + 16-bit `BLP` bitmask).
+pub struct NackEntry {
+	pub pid: U16
+	pub blp: U16
+}
+
+/// RFC 4585 §6.2.1 RTCP Generic NACK feedback message.
+pub struct RtcpNack {
+	pub senderSsrc: U32
+	pub mediaSsrc: U32
+	pub entries: List[NackEntry]
+}
+
+def RtcpNack {
+	/// Expands all `(pid, blp)` entries into the concrete list of missing 16-bit RTP sequence numbers.
+	pub fun ExpandSeqs(self) -> List[U16] {
+		let out: List[U16] = []
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			let e = self.entries[i]
+			out.Push(e.pid)
+			var bit: U16 = 0u16
+			for bit < 16u16 {
+				if ((e.blp >> bit) & 1u16) != 0u16 {
+					out.Push(e.pid + 1u16 + bit)
+				}
+				bit += 1u16
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Compacts a sorted (or arbitrary) list of missing sequence numbers into RFC 4585 `(pid, blp)` entries.
+	pub fun FromMissingSeqs(senderSsrc: U32, mediaSsrc: U32, seqs: Slice[U16]) -> RtcpNack {
+		let entries: List[NackEntry] = []
+		var i: I64 = 0
+		for i < seqs.Len() {
+			let pid = seqs[i]
+			var blp: U16 = 0u16
+			i += 1
+			for i < seqs.Len() {
+				let diff = seqs[i] - pid
+				if diff >= 1u16 && diff <= 16u16 {
+					blp = blp | (1u16 << (diff - 1u16))
+					i += 1
+				} else {
+					break
+				}
+			}
+			entries.Push(NackEntry{ pid: pid; blp: blp })
+		}
+		RtcpNack{ senderSsrc: senderSsrc; mediaSsrc: mediaSsrc; entries: entries }
+	}
+}
+
+/// Encodes an RFC 4585 RTCP Generic NACK packet (PT=205, FMT=1).
+pub fun EncodeRtcpNack(nack: RtcpNack) -> List[U8] ! WebRtcError {
+	if nack.entries.Len() == 0 || nack.entries.Len() > 256 {
+		return .Err(NewWebRtcError(.InvalidInput, "rtcp: NACK must contain 1..=256 FCI entries"))
+	}
+	let lengthWords = (2 + nack.entries.Len()) as U16
+	let out = List[U8].WithCapacity(12 + nack.entries.Len() * 4)
+	out.Push(0x80u8 | RTCP_FMT_NACK)
+	out.Push(RTCP_PT_RTPFB)
+	PushU16Be(out, lengthWords)
+	PushU32Be(out, nack.senderSsrc)
+	PushU32Be(out, nack.mediaSsrc)
+	var i: I64 = 0
+	for i < nack.entries.Len() {
+		PushU16Be(out, nack.entries[i].pid)
+		PushU16Be(out, nack.entries[i].blp)
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes and strictly validates an RFC 4585 RTCP Generic NACK packet.
+pub fun DecodeRtcpNack(buf: Slice[U8]) -> RtcpNack ! WebRtcError {
+	if buf.Len() < 16 {
+		return .Err(NewWebRtcError(.TruncatedPacket, "rtcp: truncated NACK packet"))
+	}
+	if ((buf[0] >> 6u8) & 0x03u8) != 2u8 {
+		return .Err(NewWebRtcError(.InvalidVersion, "rtcp: NACK version != 2"))
+	}
+	let fmt = buf[0] & 0x1Fu8
+	if buf[1] != RTCP_PT_RTPFB || fmt != RTCP_FMT_NACK {
+		return .Err(NewWebRtcError(.InvalidInput, "rtcp: expected PT=205 FMT=1 for NACK"))
+	}
+	let lengthWords = ReadU16Be(buf, 2) as I64
+	let byteLen = (lengthWords + 1) * 4
+	if lengthWords < 3 || byteLen > buf.Len() {
+		return .Err(NewWebRtcError(.InvalidInput, "rtcp: invalid NACK length field"))
+	}
+	let senderSsrc = ReadU32Be(buf, 4)
+	let mediaSsrc = ReadU32Be(buf, 8)
+	let fciCount = (byteLen - 12) / 4
+	let entries = List[NackEntry].WithCapacity(fciCount)
+	var i: I64 = 0
+	for i < fciCount {
+		let off = 12 + i * 4
+		entries.Push(NackEntry{ pid: ReadU16Be(buf, off); blp: ReadU16Be(buf, off + 2) })
+		i += 1
+	}
+	.Ok(RtcpNack{ senderSsrc: senderSsrc; mediaSsrc: mediaSsrc; entries: entries })
+}
+
+// --- RFC 4585 RTCP Picture Loss Indication (PT=206, FMT=1) ---
+
+/// RFC 4585 §6.3.1 RTCP Picture Loss Indication (PLI).
+pub struct RtcpPli {
+	pub senderSsrc: U32
+	pub mediaSsrc: U32
+}
+
+/// Encodes an RFC 4585 RTCP PLI packet (12 bytes).
+pub fun EncodeRtcpPli(pli: RtcpPli) -> List[U8] {
+	let out = List[U8].WithCapacity(12)
+	out.Push(0x80u8 | RTCP_FMT_PLI)
+	out.Push(RTCP_PT_PSFB)
+	PushU16Be(out, 2u16)
+	PushU32Be(out, pli.senderSsrc)
+	PushU32Be(out, pli.mediaSsrc)
+	out
+}
+
+/// Decodes and validates an RFC 4585 RTCP PLI packet.
+pub fun DecodeRtcpPli(buf: Slice[U8]) -> RtcpPli ! WebRtcError {
+	if buf.Len() < 12 {
+		return .Err(NewWebRtcError(.TruncatedPacket, "rtcp: truncated PLI packet"))
+	}
+	if ((buf[0] >> 6u8) & 0x03u8) != 2u8 {
+		return .Err(NewWebRtcError(.InvalidVersion, "rtcp: PLI version != 2"))
+	}
+	let fmt = buf[0] & 0x1Fu8
+	if buf[1] != RTCP_PT_PSFB || fmt != RTCP_FMT_PLI {
+		return .Err(NewWebRtcError(.InvalidInput, "rtcp: expected PT=206 FMT=1 for PLI"))
+	}
+	let lengthWords = ReadU16Be(buf, 2) as I64
+	if lengthWords != 2 || buf.Len() < 12 {
+		return .Err(NewWebRtcError(.InvalidInput, "rtcp: PLI length must be 2 words (12 bytes)"))
+	}
+	.Ok(RtcpPli{ senderSsrc: ReadU32Be(buf, 4); mediaSsrc: ReadU32Be(buf, 8) })
+}
+
+// --- RFC 5104 RTCP Full Intra Request (PT=206, FMT=4) ---
+
+/// Single 8-byte RFC 5104 §4.3.1.1 FIR FCI entry.
+pub struct FirEntry {
+	pub ssrc: U32
+	pub seqNr: U8
+}
+
+/// RFC 5104 RTCP Full Intra Request (FIR).
+pub struct RtcpFir {
+	pub senderSsrc: U32
+	pub mediaSsrc: U32
+	pub entries: List[FirEntry]
+}
+
+/// Encodes an RFC 5104 RTCP FIR packet (PT=206, FMT=4).
+pub fun EncodeRtcpFir(fir: RtcpFir) -> List[U8] ! WebRtcError {
+	if fir.entries.Len() == 0 || fir.entries.Len() > 128 {
+		return .Err(NewWebRtcError(.InvalidInput, "rtcp: FIR must contain 1..=128 FCI entries"))
+	}
+	let lengthWords = (2 + fir.entries.Len() * 2) as U16
+	let out = List[U8].WithCapacity(12 + fir.entries.Len() * 8)
+	out.Push(0x80u8 | RTCP_FMT_FIR)
+	out.Push(RTCP_PT_PSFB)
+	PushU16Be(out, lengthWords)
+	PushU32Be(out, fir.senderSsrc)
+	PushU32Be(out, fir.mediaSsrc)
+	var i: I64 = 0
+	for i < fir.entries.Len() {
+		PushU32Be(out, fir.entries[i].ssrc)
+		out.Push(fir.entries[i].seqNr)
+		out.Push(0u8)
+		out.Push(0u8)
+		out.Push(0u8)
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes and validates an RFC 5104 RTCP FIR packet.
+pub fun DecodeRtcpFir(buf: Slice[U8]) -> RtcpFir ! WebRtcError {
+	if buf.Len() < 20 {
+		return .Err(NewWebRtcError(.TruncatedPacket, "rtcp: truncated FIR packet"))
+	}
+	if ((buf[0] >> 6u8) & 0x03u8) != 2u8 {
+		return .Err(NewWebRtcError(.InvalidVersion, "rtcp: FIR version != 2"))
+	}
+	let fmt = buf[0] & 0x1Fu8
+	if buf[1] != RTCP_PT_PSFB || fmt != RTCP_FMT_FIR {
+		return .Err(NewWebRtcError(.InvalidInput, "rtcp: expected PT=206 FMT=4 for FIR"))
+	}
+	let lengthWords = ReadU16Be(buf, 2) as I64
+	let byteLen = (lengthWords + 1) * 4
+	if lengthWords < 4 || (lengthWords - 2) % 2 != 0 || byteLen > buf.Len() {
+		return .Err(NewWebRtcError(.InvalidInput, "rtcp: invalid FIR length field"))
+	}
+	let fciCount = (byteLen - 12) / 8
+	let entries = List[FirEntry].WithCapacity(fciCount)
+	var i: I64 = 0
+	for i < fciCount {
+		let off = 12 + i * 8
+		entries.Push(FirEntry{ ssrc: ReadU32Be(buf, off); seqNr: buf[off + 4] })
+		i += 1
+	}
+	.Ok(RtcpFir{
+		senderSsrc: ReadU32Be(buf, 4)
+		mediaSsrc: ReadU32Be(buf, 8)
+		entries: entries
+	})
+}
+
+// --- Bounded RTP Retransmission Ring Buffer ---
+
+struct RetxSlot {
+	valid: Bool
+	seq: U16
+	data: List[U8]
+}
+
+/// Fixed-capacity power-of-2 ring buffer storing recent plaintext RTP packets for NACK retransmission.
+pub struct RtpRetransmitBuffer {
+	slots: List[RetxSlot]
+	mask: I64
+}
+
+def RtpRetransmitBuffer {
+	/// Creates a ring buffer with `capacity` rounded up to a power of 2 in `[16, 4096]`.
+	pub fun New(capacity: I64) -> RtpRetransmitBuffer {
+		var cap: I64 = 16
+		for cap < capacity && cap < 4096 {
+			cap = cap * 2
+		}
+		let slots = List[RetxSlot].WithCapacity(cap)
+		var i: I64 = 0
+		for i < cap {
+			slots.Push(RetxSlot{ valid: false; seq: 0u16; data: [] })
+			i += 1
+		}
+		RtpRetransmitBuffer{ slots: slots; mask: cap - 1 }
+	}
+
+	/// Stores a copy of RTP packet `pkt` keyed by its 16-bit sequence number.
+	pub fun Store(var self, seq: U16, pkt: Slice[U8]) {
+		let idx = (seq as I64) & self.mask
+		self.slots[idx] = RetxSlot{ valid: true; seq: seq; data: CloneBytes(pkt) }
+	}
+
+	/// Looks up a cached packet by sequence number.
+	pub fun Lookup(self, seq: U16) -> ?List[U8] {
+		let idx = (seq as I64) & self.mask
+		let slot = self.slots[idx]
+		if slot.valid && slot.seq == seq {
+			return .Some(CloneBytes(slot.data.AsSlice()))
+		}
+		.None
+	}
+
+	/// Resolves all available packets requested by an RTCP Generic NACK message.
+	pub fun ResolveNack(self, nack: RtcpNack) -> List[List[U8]] {
+		let seqs = nack.ExpandSeqs()
+		let out: List[List[U8]] = []
+		var i: I64 = 0
+		for i < seqs.Len() {
+			match self.Lookup(seqs[i]) {
+				.Some(pkt) => out.Push(pkt)
+				.None => {}
+			}
+			i += 1
+		}
+		out
+	}
+}
+
+// --- `erasure` RS-FEC Media Packet Group Protection ---
+
+/// Protects a group of variable-length media packets using `erasure` Reed-Solomon FEC,
+/// producing `packets.Len() + parityCount` framed FEC wire packets.
+/// For example, `k = 16, parityCount = 4` tolerates 20% packet loss (exceeding 15%+ targets).
+pub fun EncodeMediaFecGroup(groupId: U16, packets: Slice[Slice[U8]], parityCount: I64) -> List[List[U8]] ! WebRtcError {
+	match erasure.RsPacketFecEncode(groupId, packets, parityCount) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(NewWebRtcError(.FecFailed, "fec: " + e.ToString()))
+	}
+}
+
+/// Recovers all `expectedData` original media packets from surviving FEC packets using `erasure`.
+pub fun RecoverMediaFecGroup(
+	groupId: U16,
+	expectedData: I64,
+	expectedParity: I64,
+	received: Slice[Slice[U8]],
+) -> List[List[U8]] ! WebRtcError {
+	match erasure.RsPacketFecRecover(groupId, expectedData, expectedParity, received) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(NewWebRtcError(.FecFailed, "fec: " + e.ToString()))
+	}
+}
+
+// --- 1-to-N SFU Media Track & Fanout Router ---
+
+/// Single protected SRTP packet routed to a specific SFU subscriber.
+pub struct SfuFanoutPacket {
+	pub subscriberId: String
+	pub srtpPacket: List[U8]
+}
+
+/// Per-subscriber SFU forwarding state with independent SSRC, sequence counter, and SRTP context.
+pub struct SfuSubscriber {
+	pub id: String
+	pub outSsrc: U32
+	pub nextSeq: U16
+	pub sendSrtp: SrtpContext
+	pub recvSrtp: SrtpContext
+	pub retxBuf: RtpRetransmitBuffer
+}
+
+/// Published media track in the SFU holding publisher SRTP state, keyframe feedback stats, and subscribers.
+pub struct SfuTrack {
+	pub trackId: String
+	pub publisherId: String
+	pub publisherSsrc: U32
+	pub recvSrtp: SrtpContext
+	pub sendSrtp: SrtpContext
+	pub retxBuf: RtpRetransmitBuffer
+	pub subscribers: List[SfuSubscriber]
+	pub pliRequestCount: I64
+	pub firRequestCount: I64
+	pub firSeqNr: U8
+}
+
+/// Outcome of handling a subscriber's RTCP feedback packet at the SFU.
+pub struct SfuRtcpAction {
+	pub retransmitSrtpPackets: List[List[U8]]
+	pub publisherFeedbackSrtcp: ?List[U8]
+}
+
+/// 1-to-N WebRTC-Lite SFU router managing publisher tracks and independent per-subscriber SRTP sessions.
+pub struct SfuRouter {
+	pub tracks: List[SfuTrack]
+}
+
+def SfuRouter {
+	pub fun New() -> SfuRouter {
+		SfuRouter{ tracks: [] }
+	}
+
+	fun FindTrackIndex(self, trackId: String) -> I64 {
+		var i: I64 = 0
+		for i < self.tracks.Len() {
+			if self.tracks[i].trackId == trackId {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	/// Registers a publisher track with its decrypt (`recvSrtp`) and feedback (`sendSrtp`) SRTP contexts.
+	pub fun AddTrack(
+		var self,
+		trackId: String,
+		publisherId: String,
+		publisherSsrc: U32,
+		recvSrtp: SrtpContext,
+		sendSrtp: SrtpContext,
+	) -> Unit ! WebRtcError {
+		if self.FindTrackIndex(trackId) >= 0 {
+			return .Err(NewWebRtcError(.InvalidState, "sfu: track already exists"))
+		}
+		self.tracks.Push(SfuTrack{
+			trackId: trackId
+			publisherId: publisherId
+			publisherSsrc: publisherSsrc
+			recvSrtp: recvSrtp
+			sendSrtp: sendSrtp
+			retxBuf: RtpRetransmitBuffer.New(256)
+			subscribers: []
+			pliRequestCount: 0
+			firRequestCount: 0
+			firSeqNr: 0u8
+		})
+		.Ok(.())
+	}
+
+	/// Removes a publisher track and scrubs its SRTP contexts.
+	pub fun RemoveTrack(var self, trackId: String) -> Bool {
+		let idx = self.FindTrackIndex(trackId)
+		if idx < 0 {
+			return false
+		}
+		self.tracks[idx].recvSrtp.Zeroize()
+		self.tracks[idx].sendSrtp.Zeroize()
+		var si: I64 = 0
+		for si < self.tracks[idx].subscribers.Len() {
+			self.tracks[idx].subscribers[si].sendSrtp.Zeroize()
+			self.tracks[idx].subscribers[si].recvSrtp.Zeroize()
+			si += 1
+		}
+		let last = self.tracks.Len() - 1
+		if idx != last {
+			self.tracks[idx] = self.tracks[last]
+		}
+		_ = self.tracks.Pop()
+		true
+	}
+
+	/// Attaches a subscriber with its own independent SSRC and SRTP send/recv contexts to `trackId`.
+	pub fun AddSubscriber(
+		var self,
+		trackId: String,
+		subscriberId: String,
+		outSsrc: U32,
+		sendSrtp: SrtpContext,
+		recvSrtp: SrtpContext,
+	) -> Unit ! WebRtcError {
+		let tIdx = self.FindTrackIndex(trackId)
+		if tIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "sfu: track not found"))
+		}
+		self.tracks[tIdx].subscribers.Push(SfuSubscriber{
+			id: subscriberId
+			outSsrc: outSsrc
+			nextSeq: 1u16
+			sendSrtp: sendSrtp
+			recvSrtp: recvSrtp
+			retxBuf: RtpRetransmitBuffer.New(256)
+		})
+		.Ok(.())
+	}
+
+	/// Removes a subscriber from all tracks.
+	pub fun RemoveSubscriber(var self, subscriberId: String) -> Bool {
+		var removed = false
+		var ti: I64 = 0
+		for ti < self.tracks.Len() {
+			var si: I64 = 0
+			for si < self.tracks[ti].subscribers.Len() {
+				if self.tracks[ti].subscribers[si].id == subscriberId {
+					self.tracks[ti].subscribers[si].sendSrtp.Zeroize()
+					self.tracks[ti].subscribers[si].recvSrtp.Zeroize()
+					let last = self.tracks[ti].subscribers.Len() - 1
+					if si != last {
+						self.tracks[ti].subscribers[si] = self.tracks[ti].subscribers[last]
+					}
+					_ = self.tracks[ti].subscribers.Pop()
+					removed = true
+				} else {
+					si += 1
+				}
+			}
+			ti += 1
+		}
+		removed
+	}
+
+	/// Unprotects an inbound publisher SRTP packet, caches it, and fans it out to all subscribers
+	/// with independent SSRC, sequence numbering, and per-subscriber SRTP encryption.
+	pub fun IngestPublisherSrtp(
+		var self,
+		trackId: String,
+		srtpPacket: Slice[U8],
+	) -> List[SfuFanoutPacket] ! WebRtcError {
+		let tIdx = self.FindTrackIndex(trackId)
+		if tIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "sfu: track not found"))
+		}
+		let plainRtp = try self.tracks[tIdx].recvSrtp.UnprotectRtp(srtpPacket)
+		let pubSeq = ReadU16Be(plainRtp.AsSlice(), 2)
+		self.tracks[tIdx].retxBuf.Store(pubSeq, plainRtp.AsSlice())
+
+		let subCount = self.tracks[tIdx].subscribers.Len()
+		let fanout = List[SfuFanoutPacket].WithCapacity(subCount)
+		var si: I64 = 0
+		for si < subCount {
+			let subRtp = CloneBytes(plainRtp.AsSlice())
+			let subSeq = self.tracks[tIdx].subscribers[si].nextSeq
+			self.tracks[tIdx].subscribers[si].nextSeq = subSeq + 1u16
+			PutU16Be(subRtp.AsSlice(), 2, subSeq)
+			PutU32Be(subRtp.AsSlice(), 8, self.tracks[tIdx].subscribers[si].outSsrc)
+			self.tracks[tIdx].subscribers[si].retxBuf.Store(subSeq, subRtp.AsSlice())
+			let protectedPkt = try self.tracks[tIdx].subscribers[si].sendSrtp.ProtectRtp(subRtp.AsSlice())
+			fanout.Push(SfuFanoutPacket{
+				subscriberId: self.tracks[tIdx].subscribers[si].id
+				srtpPacket: protectedPkt
+			})
+			si += 1
+		}
+		.Ok(fanout)
+	}
+
+	/// Processes an inbound subscriber SRTCP feedback packet (NACK, PLI, or FIR):
+	/// - NACK: retransmits requested packets from the subscriber's retransmission ring buffer
+	/// - PLI / FIR: increments keyframe request counters and generates a protected SRTCP PLI/FIR for the publisher
+	pub fun HandleSubscriberSrtcp(
+		var self,
+		trackId: String,
+		subscriberId: String,
+		srtcpPacket: Slice[U8],
+	) -> SfuRtcpAction ! WebRtcError {
+		let tIdx = self.FindTrackIndex(trackId)
+		if tIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "sfu: track not found"))
+		}
+		var subIdx: I64 = -1
+		var si: I64 = 0
+		for si < self.tracks[tIdx].subscribers.Len() {
+			if self.tracks[tIdx].subscribers[si].id == subscriberId {
+				subIdx = si
+				break
+			}
+			si += 1
+		}
+		if subIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "sfu: subscriber not found"))
+		}
+
+		let plainRtcp = try self.tracks[tIdx].subscribers[subIdx].recvSrtp.UnprotectRtcp(srtcpPacket)
+		if plainRtcp.Len() < 12 {
+			return .Err(NewWebRtcError(.TruncatedPacket, "sfu: RTCP feedback too short"))
+		}
+		let fmt = plainRtcp[0] & 0x1Fu8
+		let pt = plainRtcp[1]
+
+		if pt == RTCP_PT_RTPFB && fmt == RTCP_FMT_NACK {
+			let nack = try DecodeRtcpNack(plainRtcp.AsSlice())
+			let cached = self.tracks[tIdx].subscribers[subIdx].retxBuf.ResolveNack(nack)
+			let retxOut = List[List[U8]].WithCapacity(cached.Len())
+			var ci: I64 = 0
+			for ci < cached.Len() {
+				let prot = try self.tracks[tIdx].subscribers[subIdx].sendSrtp.ProtectRtp(cached[ci].AsSlice())
+				retxOut.Push(prot)
+				ci += 1
+			}
+			return .Ok(SfuRtcpAction{ retransmitSrtpPackets: retxOut; publisherFeedbackSrtcp: .None })
+		}
+
+		if pt == RTCP_PT_PSFB && fmt == RTCP_FMT_PLI {
+			_ = try DecodeRtcpPli(plainRtcp.AsSlice())
+			self.tracks[tIdx].pliRequestCount += 1
+			let pubPli = EncodeRtcpPli(RtcpPli{ senderSsrc: 1u32; mediaSsrc: self.tracks[tIdx].publisherSsrc })
+			let protPub = try self.tracks[tIdx].sendSrtp.ProtectRtcp(pubPli.AsSlice())
+			return .Ok(SfuRtcpAction{ retransmitSrtpPackets: []; publisherFeedbackSrtcp: .Some(protPub) })
+		}
+
+		if pt == RTCP_PT_PSFB && fmt == RTCP_FMT_FIR {
+			_ = try DecodeRtcpFir(plainRtcp.AsSlice())
+			self.tracks[tIdx].firRequestCount += 1
+			self.tracks[tIdx].firSeqNr = self.tracks[tIdx].firSeqNr + 1u8
+			let pubFir = try EncodeRtcpFir(RtcpFir{
+				senderSsrc: 1u32
+				mediaSsrc: self.tracks[tIdx].publisherSsrc
+				entries: [
+					FirEntry{
+						ssrc: self.tracks[tIdx].publisherSsrc
+						seqNr: self.tracks[tIdx].firSeqNr
+					},
+				]
+			})
+			let protPub = try self.tracks[tIdx].sendSrtp.ProtectRtcp(pubFir.AsSlice())
+			return .Ok(SfuRtcpAction{ retransmitSrtpPackets: []; publisherFeedbackSrtcp: .Some(protPub) })
+		}
+
+		.Ok(SfuRtcpAction{ retransmitSrtpPackets: []; publisherFeedbackSrtcp: .None })
+	}
+}

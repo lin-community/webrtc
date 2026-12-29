@@ -1,0 +1,787 @@
+//! RFC 5389 STUN codec and RFC 8445 ICE-Lite server connectivity state machine.
+//!
+//! Features:
+//! - Binding Request / Success Response / Error Response codec
+//! - Magic cookie `0x2112A442`, `XOR-MAPPED-ADDRESS` (IPv4 & IPv6)
+//! - `USERNAME`, `ICE-CONTROLLING`, `ICE-CONTROLLED`, `PRIORITY`, `USE-CANDIDATE`, `ERROR-CODE`
+//! - `MESSAGE-INTEGRITY` (RFC 5389 HMAC-SHA1 with constant-time verification)
+//! - `FINGERPRINT` (IEEE CRC-32 XOR `0x5354554E`)
+//! - ICE-Lite server state machine with anti-amplification budget & strict packet bounds
+
+import std.crypto
+import std.hash
+
+/// STUN magic cookie defined by RFC 5389 §6.
+pub const STUN_MAGIC_COOKIE: U32 = 0x2112A442u32
+
+/// Fixed STUN message header length in bytes.
+pub const STUN_HEADER_LEN: I64 = 20
+
+/// RFC 5389 FINGERPRINT XOR mask.
+pub const STUN_FINGERPRINT_XOR: U32 = 0x5354554Eu32
+
+/// Maximum accepted STUN packet size (strictly bounded against amplification/DoS).
+pub const MAX_STUN_PACKET_LEN: I64 = 1280
+
+/// Maximum tracked ICE peers per ICE-Lite agent.
+pub const MAX_ICE_PEERS: I64 = 64
+
+/// STUN message types.
+pub const STUN_BINDING_REQUEST: U16 = 0x0001u16
+pub const STUN_BINDING_RESPONSE: U16 = 0x0101u16
+pub const STUN_BINDING_ERROR: U16 = 0x0111u16
+
+/// STUN attribute types (RFC 5389 / RFC 8445).
+pub const STUN_ATTR_USERNAME: U16 = 0x0006u16
+pub const STUN_ATTR_MESSAGE_INTEGRITY: U16 = 0x0008u16
+pub const STUN_ATTR_ERROR_CODE: U16 = 0x0009u16
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS: U16 = 0x0020u16
+pub const STUN_ATTR_PRIORITY: U16 = 0x0024u16
+pub const STUN_ATTR_USE_CANDIDATE: U16 = 0x0025u16
+pub const STUN_ATTR_FINGERPRINT: U16 = 0x8028u16
+pub const STUN_ATTR_ICE_CONTROLLED: U16 = 0x8029u16
+pub const STUN_ATTR_ICE_CONTROLLING: U16 = 0x802Au16
+
+/// Target-independent IPv4/IPv6 transport address (works on native and `wasm32-wasi`).
+pub enum StunAddr {
+	V4(Array[U8, 4], U16)
+	V6(Array[U8, 16], U16)
+}
+
+def StunAddr {
+	pub fun NewV4(a: U8, b: U8, c: U8, d: U8, port: U16) -> StunAddr {
+		.V4([a, b, c, d], port)
+	}
+
+	pub fun Eq(self, other: StunAddr) -> Bool {
+		match self {
+			.V4(ip1, p1) => match other {
+				.V4(ip2, p2) => {
+					if p1 != p2 {
+						return false
+					}
+					var i: I64 = 0
+					for i < 4 {
+						if ip1[i] != ip2[i] {
+							return false
+						}
+						i += 1
+					}
+					true
+				}
+				.V6(_, _) => false
+			}
+			.V6(ip1, p1) => match other {
+				.V6(ip2, p2) => {
+					if p1 != p2 {
+						return false
+					}
+					var i: I64 = 0
+					for i < 16 {
+						if ip1[i] != ip2[i] {
+							return false
+						}
+						i += 1
+					}
+					true
+				}
+				.V4(_, _) => false
+			}
+		}
+	}
+
+	pub fun Port(self) -> U16 {
+		match self {
+			.V4(_, p) => p
+			.V6(_, p) => p
+		}
+	}
+
+	pub fun IpString(self) -> String {
+		match self {
+			.V4(ip, _) => {
+				FormatU64(ip[0] as U64) + "." + FormatU64(ip[1] as U64) + "." +
+					FormatU64(ip[2] as U64) + "." + FormatU64(ip[3] as U64)
+			}
+			.V6(ip, _) => {
+				let hex = "0123456789abcdef"
+				let out = List[U8].WithCapacity(39)
+				var g: I64 = 0
+				for g < 8 {
+					if g > 0 {
+						out.Push(b':')
+					}
+					let b0 = ip[g * 2]
+					let b1 = ip[g * 2 + 1]
+					out.Push(hex.ByteAt(((b0 >> 4u8) & 0x0Fu8) as I64))
+					out.Push(hex.ByteAt((b0 & 0x0Fu8) as I64))
+					out.Push(hex.ByteAt(((b1 >> 4u8) & 0x0Fu8) as I64))
+					out.Push(hex.ByteAt((b1 & 0x0Fu8) as I64))
+					g += 1
+				}
+				String.FromBytes(out.AsSlice())
+			}
+		}
+	}
+}
+
+/// Parsed or buildable RFC 5389 / RFC 8445 STUN message.
+pub struct StunMessage {
+	pub msgType: U16
+	pub txId: Array[U8, 12]
+	pub username: ?String
+	pub xorMappedAddr: ?StunAddr
+	pub priority: ?U32
+	pub useCandidate: Bool
+	pub iceControlling: ?U64
+	pub iceControlled: ?U64
+	pub errorCode: ?U16
+	pub errorReason: String
+	pub hasIntegrity: Bool
+	pub hasFingerprint: Bool
+}
+
+def StunMessage {
+	pub fun New(msgType: U16, txId: Array[U8, 12]) -> StunMessage {
+		StunMessage{
+			msgType: msgType
+			txId: txId
+			username: .None
+			xorMappedAddr: .None
+			priority: .None
+			useCandidate: false
+			iceControlling: .None
+			iceControlled: .None
+			errorCode: .None
+			errorReason: ""
+			hasIntegrity: false
+			hasFingerprint: false
+		}
+	}
+}
+
+/// RFC 7983 demultiplexing predicate identifying STUN packets (`first byte in 0..=3` + magic cookie).
+pub fun IsStunPacket(data: Slice[U8]) -> Bool {
+	if data.Len() < STUN_HEADER_LEN || data.Len() > MAX_STUN_PACKET_LEN {
+		return false
+	}
+	if data[0] > 3u8 {
+		return false
+	}
+	ReadU32Be(data, 4) == STUN_MAGIC_COOKIE
+}
+
+fun AppendStunAttr(out: List[U8], attrType: U16, val: Slice[U8]) {
+	PushU16Be(out, attrType)
+	PushU16Be(out, val.Len() as U16)
+	out.AppendSlice(val)
+	let pad = (4 - val.Len() % 4) % 4
+	var p: I64 = 0
+	for p < pad {
+		out.Push(0u8)
+		p += 1
+	}
+}
+
+fun EncodeXorMappedAttr(addr: StunAddr, txId: Array[U8, 12]) -> List[U8] {
+	let cookieHi = ((STUN_MAGIC_COOKIE >> 16u32) & 0xFFFFu32) as U16
+	match addr {
+		.V4(ip, port) => {
+			let out = List[U8].WithCapacity(8)
+			out.Push(0u8)
+			out.Push(0x01u8)
+			PushU16Be(out, port ^ cookieHi)
+			out.Push(ip[0] ^ ((STUN_MAGIC_COOKIE >> 24u32) as U8))
+			out.Push(ip[1] ^ (((STUN_MAGIC_COOKIE >> 16u32) & 0xFFu32) as U8))
+			out.Push(ip[2] ^ (((STUN_MAGIC_COOKIE >> 8u32) & 0xFFu32) as U8))
+			out.Push(ip[3] ^ ((STUN_MAGIC_COOKIE & 0xFFu32) as U8))
+			out
+		}
+		.V6(ip, port) => {
+			let out = List[U8].WithCapacity(20)
+			out.Push(0u8)
+			out.Push(0x02u8)
+			PushU16Be(out, port ^ cookieHi)
+			var mask: Array[U8, 16] = Array.Zero()
+			mask[0] = (STUN_MAGIC_COOKIE >> 24u32) as U8
+			mask[1] = ((STUN_MAGIC_COOKIE >> 16u32) & 0xFFu32) as U8
+			mask[2] = ((STUN_MAGIC_COOKIE >> 8u32) & 0xFFu32) as U8
+			mask[3] = (STUN_MAGIC_COOKIE & 0xFFu32) as U8
+			var i: I64 = 0
+			for i < 12 {
+				mask[4 + i] = txId[i]
+				i += 1
+			}
+			i = 0
+			for i < 16 {
+				out.Push(ip[i] ^ mask[i])
+				i += 1
+			}
+			out
+		}
+	}
+}
+
+fun DecodeXorMappedAttr(val: Slice[U8], txId: Array[U8, 12]) -> StunAddr ! WebRtcError {
+	if val.Len() < 4 {
+		return .Err(NewWebRtcError(.TruncatedPacket, "stun: XOR-MAPPED-ADDRESS truncated"))
+	}
+	let family = val[1]
+	let cookieHi = ((STUN_MAGIC_COOKIE >> 16u32) & 0xFFFFu32) as U16
+	let xPort = ReadU16Be(val, 2) ^ cookieHi
+	if family == 0x01u8 {
+		if val.Len() != 8 {
+			return .Err(NewWebRtcError(.InvalidInput, "stun: IPv4 XOR-MAPPED-ADDRESS must be 8 bytes"))
+		}
+		var ip: Array[U8, 4] = [
+			val[4] ^ ((STUN_MAGIC_COOKIE >> 24u32) as U8),
+			val[5] ^ (((STUN_MAGIC_COOKIE >> 16u32) & 0xFFu32) as U8),
+			val[6] ^ (((STUN_MAGIC_COOKIE >> 8u32) & 0xFFu32) as U8),
+			val[7] ^ ((STUN_MAGIC_COOKIE & 0xFFu32) as U8),
+		]
+		return .Ok(.V4(ip, xPort))
+	}
+	if family == 0x02u8 {
+		if val.Len() != 20 {
+			return .Err(NewWebRtcError(.InvalidInput, "stun: IPv6 XOR-MAPPED-ADDRESS must be 20 bytes"))
+		}
+		var mask: Array[U8, 16] = Array.Zero()
+		mask[0] = (STUN_MAGIC_COOKIE >> 24u32) as U8
+		mask[1] = ((STUN_MAGIC_COOKIE >> 16u32) & 0xFFu32) as U8
+		mask[2] = ((STUN_MAGIC_COOKIE >> 8u32) & 0xFFu32) as U8
+		mask[3] = (STUN_MAGIC_COOKIE & 0xFFu32) as U8
+		var i: I64 = 0
+		for i < 12 {
+			mask[4 + i] = txId[i]
+			i += 1
+		}
+		var ip: Array[U8, 16] = Array.Zero()
+		i = 0
+		for i < 16 {
+			ip[i] = val[4 + i] ^ mask[i]
+			i += 1
+		}
+		return .Ok(.V6(ip, xPort))
+	}
+	.Err(NewWebRtcError(.InvalidInput, "stun: unknown XOR-MAPPED-ADDRESS family"))
+}
+
+/// Encodes a STUN message with optional RFC 5389 `MESSAGE-INTEGRITY` (HMAC-SHA1) and `FINGERPRINT`.
+pub fun EncodeStunMessage(msg: StunMessage, integrityKey: ?Slice[U8], addFingerprint: Bool) -> List[U8] ! WebRtcError {
+	if (msg.msgType & 0xC000u16) != 0u16 {
+		return .Err(NewWebRtcError(.InvalidInput, "stun: top two bits of message type must be zero"))
+	}
+	let out = List[U8].WithCapacity(128)
+	PushU16Be(out, msg.msgType)
+	PushU16Be(out, 0u16) // length placeholder
+	PushU32Be(out, STUN_MAGIC_COOKIE)
+	out.AppendSlice(msg.txId.AsSlice())
+
+	match msg.username {
+		.Some(u) => {
+			if u.Bytes().Len() > 512 {
+				return .Err(NewWebRtcError(.PacketTooLarge, "stun: USERNAME exceeds 512 bytes"))
+			}
+			AppendStunAttr(out, STUN_ATTR_USERNAME, u.Bytes())
+		}
+		.None => {}
+	}
+	match msg.xorMappedAddr {
+		.Some(addr) => {
+			let enc = EncodeXorMappedAttr(addr, msg.txId)
+			AppendStunAttr(out, STUN_ATTR_XOR_MAPPED_ADDRESS, enc.AsSlice())
+		}
+		.None => {}
+	}
+	match msg.priority {
+		.Some(prio) => {
+			let b: Array[U8, 4] = [
+				((prio >> 24u32) & 0xFFu32) as U8,
+				((prio >> 16u32) & 0xFFu32) as U8,
+				((prio >> 8u32) & 0xFFu32) as U8,
+				(prio & 0xFFu32) as U8,
+			]
+			AppendStunAttr(out, STUN_ATTR_PRIORITY, b.AsSlice())
+		}
+		.None => {}
+	}
+	if msg.useCandidate {
+		let empty: Array[U8, 0] = []
+		AppendStunAttr(out, STUN_ATTR_USE_CANDIDATE, empty.AsSlice())
+	}
+	match msg.iceControlling {
+		.Some(tb) => {
+			let b = List[U8].WithCapacity(8)
+			PushU64Be(b, tb)
+			AppendStunAttr(out, STUN_ATTR_ICE_CONTROLLING, b.AsSlice())
+		}
+		.None => {}
+	}
+	match msg.iceControlled {
+		.Some(tb) => {
+			let b = List[U8].WithCapacity(8)
+			PushU64Be(b, tb)
+			AppendStunAttr(out, STUN_ATTR_ICE_CONTROLLED, b.AsSlice())
+		}
+		.None => {}
+	}
+	match msg.errorCode {
+		.Some(code) => {
+			if code < 300u16 || code > 699u16 {
+				return .Err(NewWebRtcError(.InvalidInput, "stun: ERROR-CODE out of 300..699 range"))
+			}
+			let reasonBytes = msg.errorReason.Bytes()
+			let b = List[U8].WithCapacity(4 + reasonBytes.Len())
+			b.Push(0u8)
+			b.Push(0u8)
+			b.Push((code / 100u16) as U8)
+			b.Push((code % 100u16) as U8)
+			b.AppendSlice(reasonBytes)
+			AppendStunAttr(out, STUN_ATTR_ERROR_CODE, b.AsSlice())
+		}
+		.None => {}
+	}
+
+	// RFC 5389 §15.4: length field during HMAC calculation includes MESSAGE-INTEGRITY (24 bytes)
+	// and excludes FINGERPRINT.
+	match integrityKey {
+		.Some(key) => {
+			let lenWithMi = out.Len() - STUN_HEADER_LEN + 24
+			if lenWithMi + STUN_HEADER_LEN > MAX_STUN_PACKET_LEN {
+				return .Err(NewWebRtcError(.PacketTooLarge, "stun: encoded packet exceeds limit"))
+			}
+			PutU16Be(out.AsSlice(), 2, lenWithMi as U16)
+			let mac = HmacSha1(key, out.AsSlice())
+			AppendStunAttr(out, STUN_ATTR_MESSAGE_INTEGRITY, mac.AsSlice())
+		}
+		.None => {}
+	}
+
+	// RFC 5389 §15.5: length field during CRC32 includes FINGERPRINT (8 bytes).
+	if addFingerprint {
+		let lenWithFp = out.Len() - STUN_HEADER_LEN + 8
+		if lenWithFp + STUN_HEADER_LEN > MAX_STUN_PACKET_LEN {
+			return .Err(NewWebRtcError(.PacketTooLarge, "stun: encoded packet exceeds limit"))
+		}
+		PutU16Be(out.AsSlice(), 2, lenWithFp as U16)
+		let fpVal = hash.Crc32(out.AsSlice()) ^ STUN_FINGERPRINT_XOR
+		let b: Array[U8, 4] = [
+			((fpVal >> 24u32) & 0xFFu32) as U8,
+			((fpVal >> 16u32) & 0xFFu32) as U8,
+			((fpVal >> 8u32) & 0xFFu32) as U8,
+			(fpVal & 0xFFu32) as U8,
+		]
+		AppendStunAttr(out, STUN_ATTR_FINGERPRINT, b.AsSlice())
+	} else {
+		let finalLen = out.Len() - STUN_HEADER_LEN
+		if finalLen + STUN_HEADER_LEN > MAX_STUN_PACKET_LEN {
+			return .Err(NewWebRtcError(.PacketTooLarge, "stun: encoded packet exceeds limit"))
+		}
+		PutU16Be(out.AsSlice(), 2, finalLen as U16)
+	}
+
+	.Ok(out)
+}
+
+/// Strictly parses and verifies a STUN packet (RFC 5389 / RFC 8445).
+pub fun ParseStunMessage(
+	buf: Slice[U8],
+	expectedKey: ?Slice[U8],
+	requireIntegrity: Bool,
+	requireFingerprint: Bool,
+) -> StunMessage ! WebRtcError {
+	let n = buf.Len()
+	if n < STUN_HEADER_LEN {
+		return .Err(NewWebRtcError(.TruncatedPacket, "stun: packet shorter than 20-byte header"))
+	}
+	if n > MAX_STUN_PACKET_LEN {
+		return .Err(NewWebRtcError(.PacketTooLarge, "stun: packet exceeds 1280-byte limit"))
+	}
+	if (buf[0] & 0xC0u8) != 0u8 {
+		return .Err(NewWebRtcError(.InvalidInput, "stun: top two header bits must be zero"))
+	}
+	let msgType = ReadU16Be(buf, 0)
+	let msgLen = ReadU16Be(buf, 2) as I64
+	if msgLen % 4 != 0 {
+		return .Err(NewWebRtcError(.InvalidInput, "stun: message length is not a multiple of 4"))
+	}
+	if STUN_HEADER_LEN + msgLen != n {
+		return .Err(NewWebRtcError(.InvalidInput, "stun: message length mismatch with datagram size"))
+	}
+	if ReadU32Be(buf, 4) != STUN_MAGIC_COOKIE {
+		return .Err(NewWebRtcError(.InvalidInput, "stun: invalid magic cookie"))
+	}
+
+	var txId: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 12 {
+		txId[i] = buf[8 + i]
+		i += 1
+	}
+
+	var msg = StunMessage.New(msgType, txId)
+	var off: I64 = STUN_HEADER_LEN
+	var sawIntegrity = false
+	var sawFingerprint = false
+
+	for off < n {
+		if !HasBytes(n, off, 4) {
+			return .Err(NewWebRtcError(.TruncatedPacket, "stun: truncated attribute header"))
+		}
+		let attrType = ReadU16Be(buf, off)
+		let attrLen = ReadU16Be(buf, off + 2) as I64
+		let valStart = off + 4
+		if !HasBytes(n, valStart, attrLen) {
+			return .Err(NewWebRtcError(.TruncatedPacket, "stun: attribute value exceeds packet bounds"))
+		}
+		let paddedLen = attrLen + 3 & ~3
+		if !HasBytes(n, valStart, paddedLen) {
+			return .Err(NewWebRtcError(.TruncatedPacket, "stun: attribute padding exceeds packet bounds"))
+		}
+		let val = buf[valStart..valStart + attrLen]
+
+		if sawFingerprint {
+			return .Err(NewWebRtcError(.InvalidInput, "stun: FINGERPRINT must be the final attribute"))
+		}
+		if sawIntegrity && attrType != STUN_ATTR_FINGERPRINT {
+			return .Err(NewWebRtcError(.InvalidInput, "stun: unexpected attribute after MESSAGE-INTEGRITY"))
+		}
+
+		if attrType == STUN_ATTR_USERNAME {
+			msg.username = .Some(String.FromBytes(val))
+		} else if attrType == STUN_ATTR_XOR_MAPPED_ADDRESS {
+			let addr = try DecodeXorMappedAttr(val, txId)
+			msg.xorMappedAddr = .Some(addr)
+		} else if attrType == STUN_ATTR_PRIORITY {
+			if attrLen != 4 {
+				return .Err(NewWebRtcError(.InvalidInput, "stun: PRIORITY must be 4 bytes"))
+			}
+			msg.priority = .Some(ReadU32Be(val, 0))
+		} else if attrType == STUN_ATTR_USE_CANDIDATE {
+			if attrLen != 0 {
+				return .Err(NewWebRtcError(.InvalidInput, "stun: USE-CANDIDATE must be 0 bytes"))
+			}
+			msg.useCandidate = true
+		} else if attrType == STUN_ATTR_ICE_CONTROLLING {
+			if attrLen != 8 {
+				return .Err(NewWebRtcError(.InvalidInput, "stun: ICE-CONTROLLING must be 8 bytes"))
+			}
+			msg.iceControlling = .Some(ReadU64Be(val, 0))
+		} else if attrType == STUN_ATTR_ICE_CONTROLLED {
+			if attrLen != 8 {
+				return .Err(NewWebRtcError(.InvalidInput, "stun: ICE-CONTROLLED must be 8 bytes"))
+			}
+			msg.iceControlled = .Some(ReadU64Be(val, 0))
+		} else if attrType == STUN_ATTR_ERROR_CODE {
+			if attrLen < 4 {
+				return .Err(NewWebRtcError(.InvalidInput, "stun: ERROR-CODE must be >= 4 bytes"))
+			}
+			let cls = (val[2] & 0x07u8) as U16
+			let num = val[3] as U16
+			msg.errorCode = .Some(cls * 100u16 + num)
+			msg.errorReason = String.FromBytes(val[4..attrLen])
+		} else if attrType == STUN_ATTR_MESSAGE_INTEGRITY {
+			if attrLen != 20 {
+				return .Err(NewWebRtcError(.AuthFailed, "stun: MESSAGE-INTEGRITY must be 20 bytes"))
+			}
+			sawIntegrity = true
+			msg.hasIntegrity = true
+			match expectedKey {
+				.Some(key) => {
+					// RFC 5389 §15.4: header length adjusted up to and including MESSAGE-INTEGRITY (off + 24 - 20)
+					let hmacInput = CloneBytes(buf[0..off])
+					let adjustedLen = off + 24 - STUN_HEADER_LEN
+					PutU16Be(hmacInput.AsSlice(), 2, adjustedLen as U16)
+					let expectedMac = HmacSha1(key, hmacInput.AsSlice())
+					if !crypto.ConstantTimeEq(expectedMac.AsSlice(), val) {
+						return .Err(NewWebRtcError(.AuthFailed, "stun: MESSAGE-INTEGRITY verification failed"))
+					}
+				}
+				.None => {}
+			}
+		} else if attrType == STUN_ATTR_FINGERPRINT {
+			if attrLen != 4 {
+				return .Err(NewWebRtcError(.AuthFailed, "stun: FINGERPRINT must be 4 bytes"))
+			}
+			sawFingerprint = true
+			msg.hasFingerprint = true
+			let expectedFp = hash.Crc32(buf[0..off]) ^ STUN_FINGERPRINT_XOR
+			let gotFp = ReadU32Be(val, 0)
+			if expectedFp != gotFp {
+				return .Err(NewWebRtcError(.AuthFailed, "stun: FINGERPRINT CRC32 mismatch"))
+			}
+		}
+
+		off = valStart + paddedLen
+	}
+
+	if requireIntegrity && !sawIntegrity {
+		return .Err(NewWebRtcError(.AuthFailed, "stun: missing required MESSAGE-INTEGRITY"))
+	}
+	if requireFingerprint && !sawFingerprint {
+		return .Err(NewWebRtcError(.AuthFailed, "stun: missing required FINGERPRINT"))
+	}
+	.Ok(msg)
+}
+
+// --- RFC 8445 ICE-Lite Server Agent ---
+
+/// ICE host/srflx candidate descriptor.
+pub struct IceCandidate {
+	pub foundation: String
+	pub component: U8
+	pub transport: String
+	pub priority: U32
+	pub addr: StunAddr
+	pub candType: String
+}
+
+def IceCandidate {
+	/// Builds a standard UDP host candidate with RFC 8445 §5.1.2.1 priority formula.
+	pub fun HostUdp(foundation: String, addr: StunAddr) -> IceCandidate {
+		// priority = (2^24)*(type preference=126) + (2^8)*(local preference=65535) + (256 - component=1)
+		let prio: U32 = (126u32 << 24u32) | (65535u32 << 8u32) | 255u32
+		IceCandidate{
+			foundation: foundation
+			component: 1u8
+			transport: "udp"
+			priority: prio
+			addr: addr
+			candType: "host"
+		}
+	}
+
+	/// Formats the candidate as an SDP `a=candidate:...` value (without leading `a=candidate:`).
+	pub fun ToSdpValue(self) -> String {
+		self.foundation + " " + FormatU64(self.component as U64) + " " + self.transport + " " +
+			FormatU32(self.priority) + " " + self.addr.IpString() + " " +
+			FormatU64(self.addr.Port() as U64) + " typ " + self.candType
+	}
+}
+
+/// Per-peer connectivity and anti-amplification tracking entry.
+pub struct IcePeerState {
+	pub addr: StunAddr
+	pub verified: Bool
+	pub nominated: Bool
+	pub priority: U32
+	pub rxBytes: I64
+	pub txBytes: I64
+}
+
+/// RFC 8445 ICE-Lite server connectivity state machine with anti-amplification protection.
+pub struct IceLiteAgent {
+	pub localUfrag: String
+	pub localPwd: String
+	pub remoteUfrag: String
+	pub remotePwd: String
+	pub localCandidates: List[IceCandidate]
+	pub remoteCandidates: List[String]
+	pub peers: List[IcePeerState]
+	pub nominatedPeer: ?StunAddr
+	pub tieBreaker: U64
+}
+
+def IceLiteAgent {
+	/// Creates a new ICE-Lite server agent with local credentials and host candidate(s).
+	pub fun New(
+		localUfrag: String,
+		localPwd: String,
+		remoteUfrag: String,
+		remotePwd: String,
+		localCandidates: List[IceCandidate],
+	) -> IceLiteAgent ! WebRtcError {
+		if localUfrag.Len() < 4 || localPwd.Len() < 22 {
+			return .Err(NewWebRtcError(.InvalidInput, "ice: local ufrag must be >= 4 chars and pwd >= 22 chars"))
+		}
+		.Ok(IceLiteAgent{
+			localUfrag: localUfrag
+			localPwd: localPwd
+			remoteUfrag: remoteUfrag
+			remotePwd: remotePwd
+			localCandidates: localCandidates
+			remoteCandidates: []
+			peers: []
+			nominatedPeer: .None
+			tieBreaker: 0x1122334455667788u64
+		})
+	}
+
+	/// Records a trickled remote SDP candidate attribute value.
+	pub fun AddRemoteCandidate(var self, candLine: String) -> Unit ! WebRtcError {
+		if self.remoteCandidates.Len() >= 64 {
+			return .Err(NewWebRtcError(.RateLimited, "ice: remote candidate table full"))
+		}
+		self.remoteCandidates.Push(candLine)
+		.Ok(.())
+	}
+
+	/// Finds or allocates a bounded peer tracking entry.
+	fun FindOrAddPeer(var self, addr: StunAddr) -> I64 ! WebRtcError {
+		var i: I64 = 0
+		for i < self.peers.Len() {
+			if self.peers[i].addr.Eq(addr) {
+				return .Ok(i)
+			}
+			i += 1
+		}
+		if self.peers.Len() >= MAX_ICE_PEERS {
+			return .Err(NewWebRtcError(.RateLimited, "ice: peer table full"))
+		}
+		self.peers.Push(IcePeerState{
+			addr: addr
+			verified: false
+			nominated: false
+			priority: 0u32
+			rxBytes: 0
+			txBytes: 0
+		})
+		.Ok(self.peers.Len() - 1)
+	}
+
+	/// Checks whether sending `bytesToSend` to `peer` respects the 3x anti-amplification budget
+	/// before the peer's address is verified by a valid authenticated STUN Binding Request.
+	pub fun CanSendTo(self, peer: StunAddr, bytesToSend: I64) -> Bool {
+		if bytesToSend < 0 {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.peers.Len() {
+			if self.peers[i].addr.Eq(peer) {
+				if self.peers[i].verified {
+					return true
+				}
+				return self.peers[i].txBytes + bytesToSend <= self.peers[i].rxBytes * 3
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Records inbound bytes received from `peer` (for anti-amplification accounting).
+	pub fun RecordInbound(var self, peer: StunAddr, byteCount: I64) -> Unit ! WebRtcError {
+		let idx = try self.FindOrAddPeer(peer)
+		if byteCount > 0 {
+			self.peers[idx].rxBytes += byteCount
+		}
+		.Ok(.())
+	}
+
+	/// Records outbound bytes sent to `peer`, enforcing anti-amplification for unverified peers.
+	pub fun RecordOutbound(var self, peer: StunAddr, byteCount: I64) -> Unit ! WebRtcError {
+		let idx = try self.FindOrAddPeer(peer)
+		if !self.peers[idx].verified && self.peers[idx].txBytes + byteCount > self.peers[idx].rxBytes * 3 {
+			return .Err(NewWebRtcError(.RateLimited, "ice: anti-amplification budget exceeded for unverified peer"))
+		}
+		if byteCount > 0 {
+			self.peers[idx].txBytes += byteCount
+		}
+		.Ok(.())
+	}
+
+	/// Returns true if `peer` has passed authenticated ICE connectivity check.
+	pub fun IsPeerVerified(self, peer: StunAddr) -> Bool {
+		var i: I64 = 0
+		for i < self.peers.Len() {
+			if self.peers[i].addr.Eq(peer) {
+				return self.peers[i].verified
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Processes an incoming STUN Binding Request from `peer` per RFC 8445 §7.3 (ICE-Lite server).
+	/// Returns the encoded STUN Binding Success Response (or 487 Role Conflict Error Response).
+	pub fun HandleBindingRequest(var self, pkt: Slice[U8], peer: StunAddr) -> List[U8] ! WebRtcError {
+		let idx = try self.FindOrAddPeer(peer)
+		self.peers[idx].rxBytes += pkt.Len()
+
+		let req = try ParseStunMessage(pkt, .Some(self.localPwd.Bytes()), true, true)
+		if req.msgType != STUN_BINDING_REQUEST {
+			return .Err(NewWebRtcError(.InvalidInput, "ice: expected STUN Binding Request"))
+		}
+
+		// Verify USERNAME == "<localUfrag>:<remoteUfrag>"
+		let expectedUser = self.localUfrag + ":" + self.remoteUfrag
+		let gotUser = match req.username {
+			.Some(u) => u
+			.None => return .Err(NewWebRtcError(.AuthFailed, "ice: missing USERNAME attribute"))
+		}
+		if !crypto.ConstantTimeEq(expectedUser.Bytes(), gotUser.Bytes()) {
+			return .Err(NewWebRtcError(.AuthFailed, "ice: USERNAME mismatch"))
+		}
+
+		// RFC 8445 §7.3.1.1: ICE-Lite is always controlled; reject ICE-CONTROLLED with 487 Role Conflict.
+		match req.iceControlled {
+			.Some(_) => {
+				var errMsg = StunMessage.New(STUN_BINDING_ERROR, req.txId)
+				errMsg.errorCode = .Some(487u16)
+				errMsg.errorReason = "Role Conflict"
+				let resp = try EncodeStunMessage(errMsg, .Some(self.localPwd.Bytes()), true)
+				self.peers[idx].txBytes += resp.Len()
+				return .Ok(resp)
+			}
+			.None => {}
+		}
+
+		self.peers[idx].verified = true
+		match req.priority {
+			.Some(p) => {
+				self.peers[idx].priority = p
+			}
+			.None => {}
+		}
+		if req.useCandidate {
+			self.peers[idx].nominated = true
+			self.nominatedPeer = .Some(peer)
+		}
+
+		var respMsg = StunMessage.New(STUN_BINDING_RESPONSE, req.txId)
+		respMsg.xorMappedAddr = .Some(peer)
+		let resp = try EncodeStunMessage(respMsg, .Some(self.localPwd.Bytes()), true)
+		self.peers[idx].txBytes += resp.Len()
+		.Ok(resp)
+	}
+}
+
+/// Builds a client-side ICE Controlling STUN Binding Request with `USERNAME`, `PRIORITY`,
+/// `ICE-CONTROLLING`, optional `USE-CANDIDATE`, `MESSAGE-INTEGRITY`, and `FINGERPRINT`.
+pub fun BuildIceBindingRequest(
+	txId: Array[U8, 12],
+	remoteUfrag: String,
+	localUfrag: String,
+	remotePwd: String,
+	priority: U32,
+	tieBreaker: U64,
+	useCandidate: Bool,
+) -> List[U8] ! WebRtcError {
+	var msg = StunMessage.New(STUN_BINDING_REQUEST, txId)
+	msg.username = .Some(remoteUfrag + ":" + localUfrag)
+	msg.priority = .Some(priority)
+	msg.iceControlling = .Some(tieBreaker)
+	msg.useCandidate = useCandidate
+	EncodeStunMessage(msg, .Some(remotePwd.Bytes()), true)
+}
+
+/// Verifies a STUN Binding Success Response against the expected transaction ID and remote password.
+pub fun VerifyIceBindingResponse(
+	pkt: Slice[U8],
+	expectedTxId: Array[U8, 12],
+	remotePwd: String,
+) -> StunAddr ! WebRtcError {
+	let resp = try ParseStunMessage(pkt, .Some(remotePwd.Bytes()), true, true)
+	if resp.msgType == STUN_BINDING_ERROR {
+		return .Err(NewWebRtcError(.RoleConflict, "ice: received STUN Binding Error Response"))
+	}
+	if resp.msgType != STUN_BINDING_RESPONSE {
+		return .Err(NewWebRtcError(.InvalidInput, "ice: expected STUN Binding Success Response"))
+	}
+	if !crypto.ConstantTimeEq(resp.txId.AsSlice(), expectedTxId.AsSlice()) {
+		return .Err(NewWebRtcError(.AuthFailed, "ice: STUN transaction ID mismatch"))
+	}
+	match resp.xorMappedAddr {
+		.Some(addr) => .Ok(addr)
+		.None => .Err(NewWebRtcError(.InvalidInput, "ice: STUN response missing XOR-MAPPED-ADDRESS"))
+	}
+}

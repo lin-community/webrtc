@@ -1,0 +1,791 @@
+//! RFC 4566 / RFC 8829 (JSEP) / RFC 8841 SDP Offer/Answer parser, serializer,
+//! and ICE-Lite negotiation helper.
+
+/// Hard safety limits defending against SDP memory/CPU bombs.
+pub const MAX_SDP_BYTES: I64 = 65536
+pub const MAX_SDP_LINES: I64 = 1024
+pub const MAX_SDP_MEDIAS: I64 = 16
+pub const MAX_SDP_CODECS: I64 = 32
+pub const MAX_SDP_CANDIDATES: I64 = 64
+
+/// Media stream direction attribute (`a=sendonly|recvonly|sendrecv|inactive`).
+pub enum SdpDirection {
+	SendRecv
+	SendOnly
+	RecvOnly
+	Inactive
+}
+
+def SdpDirection {
+	pub fun ToAttr(self) -> String {
+		match self {
+			.SendRecv => "sendrecv"
+			.SendOnly => "sendonly"
+			.RecvOnly => "recvonly"
+			.Inactive => "inactive"
+		}
+	}
+
+	pub fun Invert(self) -> SdpDirection {
+		match self {
+			.SendRecv => .SendRecv
+			.SendOnly => .RecvOnly
+			.RecvOnly => .SendOnly
+			.Inactive => .Inactive
+		}
+	}
+
+	pub fun Eq(self, other: SdpDirection) -> Bool {
+		self.ToAttr() == other.ToAttr()
+	}
+}
+
+/// DTLS connection setup role (`a=setup:actpass|active|passive`, RFC 5763 / RFC 8122).
+pub enum SdpSetup {
+	ActPass
+	Active
+	Passive
+}
+
+def SdpSetup {
+	pub fun ToAttr(self) -> String {
+		match self {
+			.ActPass => "actpass"
+			.Active => "active"
+			.Passive => "passive"
+		}
+	}
+
+	pub fun Eq(self, other: SdpSetup) -> Bool {
+		self.ToAttr() == other.ToAttr()
+	}
+}
+
+/// Parsed `a=rtpmap:<pt> <encoding>/<clock>[/<channels>]`.
+pub struct SdpRtpMap {
+	pub payloadType: U8
+	pub encoding: String
+	pub clockRate: U32
+	pub channels: String
+}
+
+/// Parsed `a=fmtp:<pt> <params>`.
+pub struct SdpFmtp {
+	pub payloadType: U8
+	pub params: String
+}
+
+/// Parsed `a=rtcp-fb:<pt> <type>[ <param>]` (e.g. `nack`, `nack pli`, `ccm fir`).
+pub struct SdpRtcpFb {
+	pub payloadType: String
+	pub fbType: String
+	pub param: String
+}
+
+/// Parsed `a=fingerprint:<alg> <value>`.
+pub struct SdpFingerprint {
+	pub alg: String
+	pub value: String
+}
+
+/// Parsed `a=ssrc:<ssrc> <attr>[:<value>]`.
+pub struct SdpSsrc {
+	pub ssrc: U32
+	pub attrName: String
+	pub attrValue: String
+}
+
+/// Parsed SDP media description (`m=...`).
+pub struct SdpMedia {
+	pub kind: String
+	pub port: U16
+	pub proto: String
+	pub fmts: List[String]
+	pub connection: String
+	pub mid: String
+	pub iceUfrag: String
+	pub icePwd: String
+	pub iceOptions: String
+	pub fingerprintAlg: String
+	pub fingerprintVal: String
+	pub setup: ?SdpSetup
+	pub direction: SdpDirection
+	pub rtcpMux: Bool
+	pub rtcpRsize: Bool
+	pub rtpmaps: List[SdpRtpMap]
+	pub fmtps: List[SdpFmtp]
+	pub rtcpFbs: List[SdpRtcpFb]
+	pub ssrcs: List[SdpSsrc]
+	pub candidates: List[String]
+}
+
+def SdpMedia {
+	pub fun New(kind: String, port: U16, proto: String) -> SdpMedia {
+		SdpMedia{
+			kind: kind
+			port: port
+			proto: proto
+			fmts: []
+			connection: "IN IP4 0.0.0.0"
+			mid: ""
+			iceUfrag: ""
+			icePwd: ""
+			iceOptions: ""
+			fingerprintAlg: ""
+			fingerprintVal: ""
+			setup: .None
+			direction: .SendRecv
+			rtcpMux: false
+			rtcpRsize: false
+			rtpmaps: []
+			fmtps: []
+			rtcpFbs: []
+			ssrcs: []
+			candidates: []
+		}
+	}
+}
+
+/// Parsed RFC 4566 / RFC 8829 WebRTC SDP Session Description.
+pub struct SdpSession {
+	pub version: I64
+	pub origin: String
+	pub sessionName: String
+	pub timing: String
+	pub iceLite: Bool
+	pub groupBundleMids: List[String]
+	pub msidSemantic: String
+	pub iceUfrag: String
+	pub icePwd: String
+	pub iceOptions: String
+	pub fingerprintAlg: String
+	pub fingerprintVal: String
+	pub setup: ?SdpSetup
+	pub medias: List[SdpMedia]
+}
+
+def SdpSession {
+	pub fun New(origin: String, sessionName: String) -> SdpSession {
+		SdpSession{
+			version: 0
+			origin: origin
+			sessionName: sessionName
+			timing: "0 0"
+			iceLite: false
+			groupBundleMids: []
+			msidSemantic: "WMS"
+			iceUfrag: ""
+			icePwd: ""
+			iceOptions: ""
+			fingerprintAlg: ""
+			fingerprintVal: ""
+			setup: .None
+			medias: []
+		}
+	}
+
+	/// Resolves effective `ice-ufrag` for media index `idx` (falling back to session level).
+	pub fun EffectiveIceUfrag(self, idx: I64) -> String {
+		if idx >= 0 && idx < self.medias.Len() && self.medias[idx].iceUfrag.Len() > 0 {
+			return self.medias[idx].iceUfrag
+		}
+		self.iceUfrag
+	}
+
+	/// Resolves effective `ice-pwd` for media index `idx`.
+	pub fun EffectiveIcePwd(self, idx: I64) -> String {
+		if idx >= 0 && idx < self.medias.Len() && self.medias[idx].icePwd.Len() > 0 {
+			return self.medias[idx].icePwd
+		}
+		self.icePwd
+	}
+
+	/// Resolves effective `(fingerprintAlg, fingerprintVal)` for media index `idx`.
+	pub fun EffectiveFingerprint(self, idx: I64) -> SdpFingerprint {
+		if idx >= 0 && idx < self.medias.Len() && self.medias[idx].fingerprintVal.Len() > 0 {
+			return SdpFingerprint{
+				alg: self.medias[idx].fingerprintAlg
+				value: self.medias[idx].fingerprintVal
+			}
+		}
+		SdpFingerprint{ alg: self.fingerprintAlg; value: self.fingerprintVal }
+	}
+
+	/// Resolves effective `a=setup:` for media index `idx`.
+	pub fun EffectiveSetup(self, idx: I64) -> ?SdpSetup {
+		if idx >= 0 && idx < self.medias.Len() {
+			match self.medias[idx].setup {
+				.Some(s) => return .Some(s)
+				.None => {}
+			}
+		}
+		self.setup
+	}
+}
+
+fun ParseSetupAttr(val: String) -> SdpSetup ! WebRtcError {
+	let v = TrimAscii(val)
+	if v == "actpass" {
+		return .Ok(.ActPass)
+	}
+	if v == "active" {
+		return .Ok(.Active)
+	}
+	if v == "passive" {
+		return .Ok(.Passive)
+	}
+	.Err(NewWebRtcError(.InvalidSdp, "sdp: invalid a=setup value"))
+}
+
+fun ParseRtpMapAttr(val: String) -> SdpRtpMap ! WebRtcError {
+	let sp = IndexByteFrom(val, b' ', 0)
+	if sp <= 0 || sp + 1 >= val.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=rtpmap"))
+	}
+	let ptVal = match ParseDecimalU64(val.Slice(0, sp), 127u64) {
+		.Some(v) => v as U8
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid payload type in a=rtpmap"))
+	}
+	let rest = val.Slice(sp + 1, val.Len())
+	let slash1 = IndexByteFrom(rest, b'/', 0)
+	if slash1 <= 0 || slash1 + 1 >= rest.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed encoding/clock in a=rtpmap"))
+	}
+	let enc = rest.Slice(0, slash1)
+	let after1 = rest.Slice(slash1 + 1, rest.Len())
+	let slash2 = IndexByteFrom(after1, b'/', 0)
+	var clockStr = after1
+	var channels = ""
+	if slash2 >= 0 {
+		clockStr = after1.Slice(0, slash2)
+		channels = after1.Slice(slash2 + 1, after1.Len())
+	}
+	let clockRate = match ParseDecimalU64(clockStr, 4294967295u64) {
+		.Some(v) => v as U32
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid clock rate in a=rtpmap"))
+	}
+	.Ok(SdpRtpMap{
+		payloadType: ptVal
+		encoding: enc
+		clockRate: clockRate
+		channels: channels
+	})
+}
+
+fun ParseFmtpAttr(val: String) -> SdpFmtp ! WebRtcError {
+	let sp = IndexByteFrom(val, b' ', 0)
+	if sp <= 0 || sp + 1 >= val.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=fmtp"))
+	}
+	let ptVal = match ParseDecimalU64(val.Slice(0, sp), 127u64) {
+		.Some(v) => v as U8
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid payload type in a=fmtp"))
+	}
+	.Ok(SdpFmtp{ payloadType: ptVal; params: TrimAscii(val.Slice(sp + 1, val.Len())) })
+}
+
+fun ParseRtcpFbAttr(val: String) -> SdpRtcpFb ! WebRtcError {
+	let parts = SplitSpaces(val)
+	if parts.Len() < 2 {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=rtcp-fb"))
+	}
+	var param = ""
+	var i: I64 = 2
+	for i < parts.Len() {
+		if i > 2 {
+			param = param + " "
+		}
+		param = param + parts[i]
+		i += 1
+	}
+	.Ok(SdpRtcpFb{ payloadType: parts[0]; fbType: parts[1]; param: param })
+}
+
+fun ParseSsrcAttr(val: String) -> SdpSsrc ! WebRtcError {
+	let sp = IndexByteFrom(val, b' ', 0)
+	if sp <= 0 || sp + 1 >= val.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=ssrc"))
+	}
+	let ssrcVal = match ParseDecimalU64(val.Slice(0, sp), 4294967295u64) {
+		.Some(v) => v as U32
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid ssrc integer in a=ssrc"))
+	}
+	let rest = val.Slice(sp + 1, val.Len())
+	let colon = IndexByteFrom(rest, b':', 0)
+	if colon < 0 {
+		return .Ok(SdpSsrc{ ssrc: ssrcVal; attrName: rest; attrValue: "" })
+	}
+	.Ok(SdpSsrc{
+		ssrc: ssrcVal
+		attrName: rest.Slice(0, colon)
+		attrValue: rest.Slice(colon + 1, rest.Len())
+	})
+}
+
+fun ParseFingerprintAttr(val: String) -> SdpFingerprint ! WebRtcError {
+	let sp = IndexByteFrom(val, b' ', 0)
+	if sp <= 0 || sp + 1 >= val.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=fingerprint"))
+	}
+	let alg = TrimAscii(val.Slice(0, sp))
+	let fp = TrimAscii(val.Slice(sp + 1, val.Len()))
+	if EqAsciiIgnoreCase(alg, "sha-256") {
+		_ = try ParseSha256Fingerprint(fp)
+	}
+	.Ok(SdpFingerprint{ alg: alg; value: fp })
+}
+
+/// Strictly parses an RFC 4566 / RFC 8829 WebRTC SDP document.
+pub fun ParseSdp(raw: String) -> SdpSession ! WebRtcError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: empty SDP document"))
+	}
+	if n > MAX_SDP_BYTES {
+		return .Err(NewWebRtcError(.PacketTooLarge, "sdp: document exceeds 64 KiB limit"))
+	}
+
+	var sess = SdpSession.New("", "")
+	var hasVersion = false
+	var hasOrigin = false
+	var hasSessionName = false
+	var inMedia = false
+	var lineCount: I64 = 0
+	var pos: I64 = 0
+
+	for pos < n {
+		var end = pos
+		for end < n && raw.ByteAt(end) != b'\n' {
+			end += 1
+		}
+		var lineEnd = end
+		if lineEnd > pos && raw.ByteAt(lineEnd - 1) == b'\r' {
+			lineEnd -= 1
+		}
+		let line = raw.Slice(pos, lineEnd)
+		pos = if end < n { end + 1 } else { n }
+
+		if line.Len() == 0 {
+			continue
+		}
+		lineCount += 1
+		if lineCount > MAX_SDP_LINES {
+			return .Err(NewWebRtcError(.PacketTooLarge, "sdp: exceeds maximum line count"))
+		}
+		if line.Len() < 2 || line.ByteAt(1) != b'=' {
+			return .Err(NewWebRtcError(.InvalidSdp, "sdp: line missing '<type>=' prefix"))
+		}
+
+		let typ = line.ByteAt(0)
+		let val = line.Slice(2, line.Len())
+
+		if typ == b'v' {
+			if hasVersion {
+				return .Err(NewWebRtcError(.InvalidSdp, "sdp: duplicate v= line"))
+			}
+			if val != "0" {
+				return .Err(NewWebRtcError(.InvalidVersion, "sdp: unsupported SDP version (expected v=0)"))
+			}
+			hasVersion = true
+			sess.version = 0
+		} else if typ == b'o' {
+			if val.Len() == 0 {
+				return .Err(NewWebRtcError(.InvalidSdp, "sdp: empty o= line"))
+			}
+			hasOrigin = true
+			sess.origin = val
+		} else if typ == b's' {
+			hasSessionName = true
+			sess.sessionName = val
+		} else if typ == b't' {
+			sess.timing = val
+		} else if typ == b'c' {
+			if inMedia {
+				let mIdx = sess.medias.Len() - 1
+				sess.medias[mIdx].connection = val
+			}
+		} else if typ == b'm' {
+			if sess.medias.Len() >= MAX_SDP_MEDIAS {
+				return .Err(NewWebRtcError(.PacketTooLarge, "sdp: exceeds maximum media sections"))
+			}
+			let parts = SplitSpaces(val)
+			if parts.Len() < 4 {
+				return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed m= line"))
+			}
+			let kind = parts[0]
+			if kind != "video" && kind != "audio" && kind != "application" {
+				return .Err(NewWebRtcError(.InvalidSdp, "sdp: unsupported media kind"))
+			}
+			let port = match ParseDecimalU64(parts[1], 65535u64) {
+				.Some(p) => p as U16
+				.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid media port"))
+			}
+			let m = SdpMedia.New(kind, port, parts[2])
+			var fIdx: I64 = 3
+			for fIdx < parts.Len() {
+				if m.fmts.Len() >= MAX_SDP_CODECS {
+					return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many media formats"))
+				}
+				m.fmts.Push(parts[fIdx])
+				fIdx += 1
+			}
+			sess.medias.Push(m)
+			inMedia = true
+		} else if typ == b'a' {
+			if !inMedia {
+				if val == "ice-lite" {
+					sess.iceLite = true
+				} else if StartsWithStr(val, "group:BUNDLE ") {
+					let mids = SplitSpaces(val.Slice(13, val.Len()))
+					var mi: I64 = 0
+					for mi < mids.Len() {
+						sess.groupBundleMids.Push(mids[mi])
+						mi += 1
+					}
+				} else if StartsWithStr(val, "msid-semantic:") {
+					sess.msidSemantic = TrimAscii(val.Slice(14, val.Len()))
+				} else if StartsWithStr(val, "ice-ufrag:") {
+					sess.iceUfrag = TrimAscii(val.Slice(10, val.Len()))
+				} else if StartsWithStr(val, "ice-pwd:") {
+					sess.icePwd = TrimAscii(val.Slice(8, val.Len()))
+				} else if StartsWithStr(val, "ice-options:") {
+					sess.iceOptions = TrimAscii(val.Slice(12, val.Len()))
+				} else if StartsWithStr(val, "fingerprint:") {
+					let fp = try ParseFingerprintAttr(val.Slice(12, val.Len()))
+					sess.fingerprintAlg = fp.alg
+					sess.fingerprintVal = fp.value
+				} else if StartsWithStr(val, "setup:") {
+					let st = try ParseSetupAttr(val.Slice(6, val.Len()))
+					sess.setup = .Some(st)
+				}
+			} else {
+				let mIdx = sess.medias.Len() - 1
+				if StartsWithStr(val, "mid:") {
+					sess.medias[mIdx].mid = TrimAscii(val.Slice(4, val.Len()))
+				} else if StartsWithStr(val, "ice-ufrag:") {
+					sess.medias[mIdx].iceUfrag = TrimAscii(val.Slice(10, val.Len()))
+				} else if StartsWithStr(val, "ice-pwd:") {
+					sess.medias[mIdx].icePwd = TrimAscii(val.Slice(8, val.Len()))
+				} else if StartsWithStr(val, "ice-options:") {
+					sess.medias[mIdx].iceOptions = TrimAscii(val.Slice(12, val.Len()))
+				} else if StartsWithStr(val, "fingerprint:") {
+					let fp = try ParseFingerprintAttr(val.Slice(12, val.Len()))
+					sess.medias[mIdx].fingerprintAlg = fp.alg
+					sess.medias[mIdx].fingerprintVal = fp.value
+				} else if StartsWithStr(val, "setup:") {
+					let st = try ParseSetupAttr(val.Slice(6, val.Len()))
+					sess.medias[mIdx].setup = .Some(st)
+				} else if val == "sendonly" {
+					sess.medias[mIdx].direction = .SendOnly
+				} else if val == "recvonly" {
+					sess.medias[mIdx].direction = .RecvOnly
+				} else if val == "sendrecv" {
+					sess.medias[mIdx].direction = .SendRecv
+				} else if val == "inactive" {
+					sess.medias[mIdx].direction = .Inactive
+				} else if val == "rtcp-mux" {
+					sess.medias[mIdx].rtcpMux = true
+				} else if val == "rtcp-rsize" {
+					sess.medias[mIdx].rtcpRsize = true
+				} else if StartsWithStr(val, "rtpmap:") {
+					if sess.medias[mIdx].rtpmaps.Len() >= MAX_SDP_CODECS {
+						return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many a=rtpmap attributes"))
+					}
+					let rm = try ParseRtpMapAttr(val.Slice(7, val.Len()))
+					sess.medias[mIdx].rtpmaps.Push(rm)
+				} else if StartsWithStr(val, "fmtp:") {
+					if sess.medias[mIdx].fmtps.Len() >= MAX_SDP_CODECS {
+						return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many a=fmtp attributes"))
+					}
+					let fm = try ParseFmtpAttr(val.Slice(5, val.Len()))
+					sess.medias[mIdx].fmtps.Push(fm)
+				} else if StartsWithStr(val, "rtcp-fb:") {
+					if sess.medias[mIdx].rtcpFbs.Len() >= MAX_SDP_CODECS * 4 {
+						return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many a=rtcp-fb attributes"))
+					}
+					let fb = try ParseRtcpFbAttr(val.Slice(8, val.Len()))
+					sess.medias[mIdx].rtcpFbs.Push(fb)
+				} else if StartsWithStr(val, "ssrc:") {
+					let ss = try ParseSsrcAttr(val.Slice(5, val.Len()))
+					sess.medias[mIdx].ssrcs.Push(ss)
+				} else if StartsWithStr(val, "candidate:") {
+					if sess.medias[mIdx].candidates.Len() >= MAX_SDP_CANDIDATES {
+						return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many a=candidate attributes"))
+					}
+					sess.medias[mIdx].candidates.Push(TrimAscii(val.Slice(10, val.Len())))
+				}
+			}
+		}
+	}
+
+	if !hasVersion || !hasOrigin || !hasSessionName {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: missing mandatory v=, o=, or s= line"))
+	}
+	.Ok(sess)
+}
+
+fun PushLine(buf: List[U8], line: String) {
+	buf.AppendSlice(line.Bytes())
+	buf.Push(b'\r')
+	buf.Push(b'\n')
+}
+
+/// Serializes an `SdpSession` to RFC 4566 CRLF-terminated SDP text.
+pub fun SerializeSdp(sess: SdpSession) -> String {
+	let out = List[U8].WithCapacity(1024)
+
+	PushLine(out, "v=0")
+	PushLine(out, "o=" + sess.origin)
+	PushLine(out, "s=" + sess.sessionName)
+	PushLine(out, "t=" + sess.timing)
+	if sess.iceLite {
+		PushLine(out, "a=ice-lite")
+	}
+	if sess.groupBundleMids.Len() > 0 {
+		var line = "a=group:BUNDLE"
+		var i: I64 = 0
+		for i < sess.groupBundleMids.Len() {
+			line = line + " " + sess.groupBundleMids[i]
+			i += 1
+		}
+		PushLine(out, line)
+	}
+	if sess.msidSemantic.Len() > 0 {
+		PushLine(out, "a=msid-semantic: " + sess.msidSemantic)
+	}
+	if sess.iceUfrag.Len() > 0 {
+		PushLine(out, "a=ice-ufrag:" + sess.iceUfrag)
+	}
+	if sess.icePwd.Len() > 0 {
+		PushLine(out, "a=ice-pwd:" + sess.icePwd)
+	}
+	if sess.iceOptions.Len() > 0 {
+		PushLine(out, "a=ice-options:" + sess.iceOptions)
+	}
+	if sess.fingerprintVal.Len() > 0 {
+		PushLine(out, "a=fingerprint:" + sess.fingerprintAlg + " " + sess.fingerprintVal)
+	}
+	match sess.setup {
+		.Some(st) => PushLine(out, "a=setup:" + st.ToAttr())
+		.None => {}
+	}
+
+	var mi: I64 = 0
+	for mi < sess.medias.Len() {
+		let m = sess.medias[mi]
+		var mLine = "m=" + m.kind + " " + FormatU64(m.port as U64) + " " + m.proto
+		var fi: I64 = 0
+		for fi < m.fmts.Len() {
+			mLine = mLine + " " + m.fmts[fi]
+			fi += 1
+		}
+		PushLine(out, mLine)
+		if m.connection.Len() > 0 {
+			PushLine(out, "c=" + m.connection)
+		}
+		if m.mid.Len() > 0 {
+			PushLine(out, "a=mid:" + m.mid)
+		}
+		if m.iceUfrag.Len() > 0 {
+			PushLine(out, "a=ice-ufrag:" + m.iceUfrag)
+		}
+		if m.icePwd.Len() > 0 {
+			PushLine(out, "a=ice-pwd:" + m.icePwd)
+		}
+		if m.iceOptions.Len() > 0 {
+			PushLine(out, "a=ice-options:" + m.iceOptions)
+		}
+		if m.fingerprintVal.Len() > 0 {
+			PushLine(out, "a=fingerprint:" + m.fingerprintAlg + " " + m.fingerprintVal)
+		}
+		match m.setup {
+			.Some(st) => PushLine(out, "a=setup:" + st.ToAttr())
+			.None => {}
+		}
+		PushLine(out, "a=" + m.direction.ToAttr())
+		if m.rtcpMux {
+			PushLine(out, "a=rtcp-mux")
+		}
+		if m.rtcpRsize {
+			PushLine(out, "a=rtcp-rsize")
+		}
+		var ri: I64 = 0
+		for ri < m.rtpmaps.Len() {
+			let rm = m.rtpmaps[ri]
+			var rl = "a=rtpmap:" + FormatU64(rm.payloadType as U64) + " " + rm.encoding + "/" + FormatU32(rm.clockRate)
+			if rm.channels.Len() > 0 {
+				rl = rl + "/" + rm.channels
+			}
+			PushLine(out, rl)
+			ri += 1
+		}
+		var pi: I64 = 0
+		for pi < m.fmtps.Len() {
+			let fm = m.fmtps[pi]
+			PushLine(out, "a=fmtp:" + FormatU64(fm.payloadType as U64) + " " + fm.params)
+			pi += 1
+		}
+		var fbi: I64 = 0
+		for fbi < m.rtcpFbs.Len() {
+			let fb = m.rtcpFbs[fbi]
+			var fl = "a=rtcp-fb:" + fb.payloadType + " " + fb.fbType
+			if fb.param.Len() > 0 {
+				fl = fl + " " + fb.param
+			}
+			PushLine(out, fl)
+			fbi += 1
+		}
+		var si: I64 = 0
+		for si < m.ssrcs.Len() {
+			let ss = m.ssrcs[si]
+			var sl = "a=ssrc:" + FormatU32(ss.ssrc) + " " + ss.attrName
+			if ss.attrValue.Len() > 0 {
+				sl = sl + ":" + ss.attrValue
+			}
+			PushLine(out, sl)
+			si += 1
+		}
+		var ci: I64 = 0
+		for ci < m.candidates.Len() {
+			PushLine(out, "a=candidate:" + m.candidates[ci])
+			ci += 1
+		}
+		mi += 1
+	}
+
+	String.FromBytes(out.AsSlice())
+}
+
+/// Configuration for generating an RFC-compliant ICE-Lite SDP Answer from a client Offer.
+pub struct SdpAnswerConfig {
+	pub sessionId: String
+	pub localUfrag: String
+	pub localPwd: String
+	pub fingerprintSha256: String
+	pub localCandidates: List[IceCandidate]
+	pub preferPassiveSetup: Bool
+	pub forcedDirection: ?SdpDirection
+	pub localSsrc: ?U32
+	pub localCname: String
+}
+
+/// Validates a client SDP Offer and builds an RFC-compliant ICE-Lite SDP Answer.
+pub fun BuildIceLiteAnswer(offer: SdpSession, cfg: SdpAnswerConfig) -> SdpSession ! WebRtcError {
+	if offer.medias.Len() == 0 {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: offer must contain at least one m= section"))
+	}
+	if cfg.localUfrag.Len() < 4 || cfg.localPwd.Len() < 22 {
+		return .Err(NewWebRtcError(.InvalidInput, "sdp: answer local ice-ufrag/ice-pwd too short"))
+	}
+	_ = try ParseSha256Fingerprint(cfg.fingerprintSha256)
+
+	var ans = SdpSession.New("- " + cfg.sessionId + " 2 IN IP4 127.0.0.1", "-")
+	ans.iceLite = true
+	ans.msidSemantic = "WMS"
+
+	var i: I64 = 0
+	for i < offer.medias.Len() {
+		let om = offer.medias[i]
+		let remUfrag = offer.EffectiveIceUfrag(i)
+		let remPwd = offer.EffectiveIcePwd(i)
+		if remUfrag.Len() < 4 || remPwd.Len() < 22 {
+			return .Err(NewWebRtcError(.InvalidSdp, "sdp: offer missing valid ice-ufrag or ice-pwd"))
+		}
+		let remFp = offer.EffectiveFingerprint(i)
+		if !EqAsciiIgnoreCase(remFp.alg, "sha-256") || remFp.value.Len() == 0 {
+			return .Err(NewWebRtcError(.InvalidSdp, "sdp: offer missing required sha-256 fingerprint"))
+		}
+		_ = try ParseSha256Fingerprint(remFp.value)
+
+		let offerSetup = match offer.EffectiveSetup(i) {
+			.Some(st) => st
+			.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: offer missing required a=setup attribute"))
+		}
+		let ansSetup = match offerSetup {
+			.ActPass => if cfg.preferPassiveSetup {
+				SdpSetup.Passive
+			} else {
+				SdpSetup.Active
+			}
+			.Active => SdpSetup.Passive
+			.Passive => SdpSetup.Active
+		}
+
+		let ansDir = match cfg.forcedDirection {
+			.Some(d) => d
+			.None => om.direction.Invert()
+		}
+
+		let port: U16 = if cfg.localCandidates.Len() > 0 {
+			cfg.localCandidates[0].addr.Port()
+		} else {
+			9u16
+		}
+		var am = SdpMedia.New(om.kind, port, om.proto)
+		let mid = if om.mid.Len() > 0 {
+			om.mid
+		} else {
+			FormatI64(i)
+		}
+		am.mid = mid
+		ans.groupBundleMids.Push(mid)
+
+		var fi: I64 = 0
+		for fi < om.fmts.Len() {
+			am.fmts.Push(om.fmts[fi])
+			fi += 1
+		}
+		am.iceUfrag = cfg.localUfrag
+		am.icePwd = cfg.localPwd
+		am.iceOptions = "trickle"
+		am.fingerprintAlg = "sha-256"
+		am.fingerprintVal = cfg.fingerprintSha256
+		am.setup = .Some(ansSetup)
+		am.direction = ansDir
+		am.rtcpMux = true
+		am.rtcpRsize = om.rtcpRsize
+
+		var ri: I64 = 0
+		for ri < om.rtpmaps.Len() {
+			am.rtpmaps.Push(om.rtpmaps[ri])
+			ri += 1
+		}
+		var pi: I64 = 0
+		for pi < om.fmtps.Len() {
+			am.fmtps.Push(om.fmtps[pi])
+			pi += 1
+		}
+		var fbi: I64 = 0
+		for fbi < om.rtcpFbs.Len() {
+			am.rtcpFbs.Push(om.rtcpFbs[fbi])
+			fbi += 1
+		}
+
+		match cfg.localSsrc {
+			.Some(ssrc) => {
+				if om.kind != "application" {
+					am.ssrcs.Push(SdpSsrc{
+						ssrc: ssrc
+						attrName: "cname"
+						attrValue: if cfg.localCname.Len() > 0 {
+							cfg.localCname
+						} else {
+							"webrtc-lite"
+						}
+					})
+				}
+			}
+			.None => {}
+		}
+
+		var ci: I64 = 0
+		for ci < cfg.localCandidates.Len() {
+			am.candidates.Push(cfg.localCandidates[ci].ToSdpValue())
+			ci += 1
+		}
+		ans.medias.Push(am)
+		i += 1
+	}
+
+	.Ok(ans)
+}

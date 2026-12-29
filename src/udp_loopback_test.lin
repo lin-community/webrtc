@@ -1,0 +1,269 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.crypto
+import std.net
+import std.testing
+import std.time
+
+fun SocketAddrToStunAddr(sa: net.SocketAddr) -> StunAddr {
+	match sa.ip {
+		.V4(octets) => .V4(octets, sa.port)
+		.V6(octets) => .V6(octets, sa.port)
+	}
+}
+
+@Test
+fun TestLiveUdpLoopbackIceDtlsSrtpRoundtrip(t: ^testing.Test) {
+	var srvSock = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("bind srv udp failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		srvSock.Close()
+	}
+	srvSock.SetReadTimeout(time.Duration.FromMillis(2000))
+
+	var cliSock = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("bind cli udp failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cliSock.Close()
+	}
+	cliSock.SetReadTimeout(time.Duration.FromMillis(2000))
+
+	let srvAddr = match srvSock.LocalAddr() {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let cliAddr = match cliSock.LocalAddr() {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let srvId = DtlsIdentity.FromSeed(MakeSeed32(81u8), "udp-srv")
+	let cliId = DtlsIdentity.FromSeed(MakeSeed32(82u8), "udp-cli")
+	let cookieSec = MakeSeed32(83u8)
+
+	let srv = box WhipWhepServer.New(WhipWhepConfig{
+		bearerToken: "loopback-token"
+		iceAddr: SocketAddrToStunAddr(srvAddr)
+		identity: srvId
+		cookieSecret: cookieSec
+		preferredProfile: .AeadAes128Gcm
+		maxSessions: 8
+	})
+
+	let offerSdp = MakeTestOfferSdp(
+		"loopufrg",
+		"looppwd12345678901234567",
+		cliId.fingerprintSha256,
+		0xCAFE0001u32,
+		"sendonly",
+	)
+	let resp = srv.HandleHttp(WhipHttpRequest{
+		method: "POST"
+		path: "/whip/loop"
+		authorization: "Bearer loopback-token"
+		contentType: "application/sdp"
+		ifMatch: ""
+		body: offerSdp
+	})
+	t.Equal(resp.status, 201)
+	let sessionId = resp.location.Slice(6, resp.location.Len())
+	let ansSdp = match ParseSdp(resp.body) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Background UDP server loop handling STUN + DTLS + 3 SRTP packets
+	let srvDone = spawn {
+		var s = srvSock
+		var gotMediaCount: I64 = 0
+		var iters: I64 = 0
+		for iters < 32 && gotMediaCount < 3 {
+			iters += 1
+			let rx: List[U8] = []
+			let meta = match s.RecvFrom(rx, 4096) {
+				.Ok(m) => m
+				.Err(_) => break
+			}
+			let datagram = rx.AsSlice()[0..meta.n]
+			let peerStun = SocketAddrToStunAddr(meta.from)
+			let res = match srv.ProcessUdpPacket(sessionId, datagram, peerStun) {
+				.Ok(r) => r
+				.Err(_) => break
+			}
+			var ri: I64 = 0
+			for ri < res.repliesToSender.Len() {
+				_ = s.SendTo(res.repliesToSender[ri].AsSlice(), meta.from)
+				ri += 1
+			}
+			if IsRtpOrRtcpPacket(datagram) && !IsRtcpPacket(datagram) {
+				gotMediaCount += 1
+				// Echo authenticated ACK back using a tiny marker over UDP
+				let ack = "OK:" + FormatI64(gotMediaCount)
+				_ = s.SendTo(ack.Bytes(), meta.from)
+			}
+		}
+		gotMediaCount
+	}
+
+	// 1. Live UDP STUN/ICE-Lite connectivity check + nomination
+	let txId: Array[U8, 12] = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 1u8, 2u8]
+	let stunReq = match BuildIceBindingRequest(
+		txId,
+		ansSdp.EffectiveIceUfrag(0),
+		"loopufrg",
+		ansSdp.EffectiveIcePwd(0),
+		123456u32,
+		42u64,
+		true,
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match cliSock.SendTo(stunReq.AsSlice(), srvAddr) {
+		.Ok(_) => 0
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let stunRx: List[U8] = []
+	let stunMeta = match cliSock.RecvFrom(stunRx, 2048) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("recv stun resp failed: " + e.ToString())
+			return
+		}
+	}
+	let mapped = match VerifyIceBindingResponse(stunRx.AsSlice()[0..stunMeta.n], txId, ansSdp.EffectiveIcePwd(0)) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(mapped.Eq(SocketAddrToStunAddr(cliAddr)))
+
+	// 2. Live UDP DTLS handshake (ClientHello -> HVR -> ClientHello+Cookie -> ServerFlight -> ClientFlight -> ServerFin)
+	var cliDtls = match DtlsTransport.New(
+		.Client,
+		cliId,
+		MakeSeed32(84u8),
+		.Some(srvId.fingerprintSha256),
+		[SRTP_PROFILE_AEAD_AES_128_GCM],
+		cookieSec,
+		sessionId.Bytes(),
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let ch1 = match cliDtls.StartClientHandshake() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = cliSock.SendTo(ch1.AsSlice(), srvAddr)
+
+	var safetySteps: I64 = 0
+	for !cliDtls.IsConnected() && safetySteps < 20 {
+		safetySteps += 1
+		let rx: List[U8] = []
+		let m = match cliSock.RecvFrom(rx, 4096) {
+			.Ok(meta) => meta
+			.Err(e) => {
+				t.Fail("dtls udp recv failed: " + e.ToString())
+				return
+			}
+		}
+		let outs = match cliDtls.HandleDatagram(rx.AsSlice()[0..m.n]) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("dtls handle failed: " + e.ToString())
+				return
+			}
+		}
+		var oi: I64 = 0
+		for oi < outs.Len() {
+			_ = cliSock.SendTo(outs[oi].AsSlice(), srvAddr)
+			oi += 1
+		}
+	}
+	t.Assert(cliDtls.IsConnected())
+
+	// 3. Export SRTP keys from live DTLS session and transmit 3 SRTP packets over live UDP!
+	let exp = match cliDtls.ExportSrtpKeyingMaterial() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var cliSrtp = match SrtpContext.New(.AeadAes128Gcm, exp.clientMasterKey.AsSlice(), exp.clientMasterSalt.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	var seq: I64 = 1
+	for seq <= 3 {
+		let rtp = MakeTestRtp(seq as U16, (seq * 3000) as U32, 0xCAFE0001u32, 320, seq as U8)
+		let srtp = match cliSrtp.ProtectRtp(rtp.AsSlice()) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		_ = cliSock.SendTo(srtp.AsSlice(), srvAddr)
+		let ackBuf: List[U8] = []
+		let ackMeta = match cliSock.RecvFrom(ackBuf, 64) {
+			.Ok(m) => m
+			.Err(e) => {
+				t.Fail("ack recv failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(String.FromBytes(ackBuf.AsSlice()[0..ackMeta.n]), "OK:" + FormatI64(seq))
+		seq += 1
+	}
+
+	let srvGot = srvDone.Join()
+	t.Equal(srvGot, 3)
+
+	// Verify cached RTP packets in SFU retransmission ring buffer match plaintext sent
+	match srv.sfu.tracks[0].retxBuf.Lookup(2u16) {
+		.Some(cached) => {
+			let expected = MakeTestRtp(2u16, 6000u32, 0xCAFE0001u32, 320, 2u8)
+			t.Assert(crypto.ConstantTimeEq(cached.AsSlice(), expected.AsSlice()))
+		}
+		.None => t.Fail("expected packet seq=2 cached in SFU retx buffer")
+	}
+}

@@ -1,0 +1,159 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchSrtpGcmSealUnseal(b: ^testing.Bench) {
+	let key: Array[U8, 16] = [
+		0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8,
+		0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+	]
+	let salt: Array[U8, 12] = [
+		0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8,
+		0x0Cu8,
+	]
+	let tx = box (match SrtpContext.New(.AeadAes128Gcm, key.AsSlice(), salt.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => panic "gcm tx init failed"
+	})
+	let rx = box (match SrtpContext.New(.AeadAes128Gcm, key.AsSlice(), salt.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => panic "gcm rx init failed"
+	})
+	let rtp = MakeTestRtp(1u16, 90000u32, 0xCAFEBABEu32, 1200, 7u8)
+	let sealed = List[U8].WithCapacity(1280)
+	let plain = List[U8].WithCapacity(1280)
+	let seqState: List[U16] = [1u16]
+	b.SetBytes(1212)
+	b.Iter { =>
+		let s = seqState[0]
+		PutU16Be(rtp.AsSlice(), 2, s)
+		seqState[0] = s + 1u16
+		_ = tx.ProtectRtpInto(rtp.AsSlice(), sealed)
+		_ = rx.UnprotectRtpInto(sealed.AsSlice(), plain)
+		b.Keep(plain.Len())
+	}
+}
+
+@Bench
+fun BenchSrtpCmHmacSealUnseal(b: ^testing.Bench) {
+	let key: Array[U8, 16] = [
+		0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8,
+		0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+	]
+	let salt: Array[U8, 14] = [
+		0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8,
+		0x0Cu8, 0x0Du8, 0x0Eu8,
+	]
+	let tx = box (match SrtpContext.New(.Aes128CmHmacSha1_80, key.AsSlice(), salt.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => panic "cm tx init failed"
+	})
+	let rx = box (match SrtpContext.New(.Aes128CmHmacSha1_80, key.AsSlice(), salt.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => panic "cm rx init failed"
+	})
+	let rtp = MakeTestRtp(1u16, 90000u32, 0xCAFEBABEu32, 1200, 9u8)
+	let sealed = List[U8].WithCapacity(1280)
+	let plain = List[U8].WithCapacity(1280)
+	let seqState: List[U16] = [1u16]
+	b.SetBytes(1212)
+	b.Iter { =>
+		let s = seqState[0]
+		PutU16Be(rtp.AsSlice(), 2, s)
+		seqState[0] = s + 1u16
+		_ = tx.ProtectRtpInto(rtp.AsSlice(), sealed)
+		_ = rx.UnprotectRtpInto(sealed.AsSlice(), plain)
+		b.Keep(plain.Len())
+	}
+}
+
+@Bench
+fun BenchStunBindingIntegrity(b: ^testing.Bench) {
+	let txId: Array[U8, 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+	let pwd = "serverpassword1234567890"
+	let req = match BuildIceBindingRequest(txId, "srvu1234", "cliu5678", pwd, 1853824767u32, 0x12345678u64, true) {
+		.Ok(p) => p
+		.Err(_) => panic "stun encode failed"
+	}
+	let pwdBytes = pwd.Bytes()
+	let reqSl = req.AsSlice()
+	b.SetBytes(reqSl.Len())
+	b.Iter { =>
+		let parsed = match ParseStunMessage(reqSl, .Some(pwdBytes), true, true) {
+			.Ok(m) => m
+			.Err(_) => panic "stun parse failed"
+		}
+		b.Keep(parsed.msgType as I64)
+	}
+}
+
+@Bench
+fun BenchSdpOfferAnswer(b: ^testing.Bench) {
+	let cliId = DtlsIdentity.FromSeed(MakeSeed32(1u8), "bench-cli")
+	let srvId = DtlsIdentity.FromSeed(MakeSeed32(2u8), "bench-srv")
+	let rawOffer = MakeTestOfferSdp(
+		"ufrag123",
+		"pwd123456789012345678901",
+		cliId.fingerprintSha256,
+		0x11223344u32,
+		"sendonly",
+	)
+	let cfg = SdpAnswerConfig{
+		sessionId: "123456789"
+		localUfrag: "srvu9876"
+		localPwd: "srvpwd123456789012345678"
+		fingerprintSha256: srvId.fingerprintSha256
+		localCandidates: [IceCandidate.HostUdp("1", StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 50000u16))]
+		preferPassiveSetup: true
+		forcedDirection: .None
+		localSsrc: .Some(0x55667788u32)
+		localCname: "sfu"
+	}
+	b.SetBytes(rawOffer.Len())
+	b.Iter { =>
+		let offer = match ParseSdp(rawOffer) {
+			.Ok(s) => s
+			.Err(_) => panic "sdp parse failed"
+		}
+		let ans = match BuildIceLiteAnswer(offer, cfg) {
+			.Ok(a) => a
+			.Err(_) => panic "sdp answer failed"
+		}
+		let out = SerializeSdp(ans)
+		b.Keep(out.Len())
+	}
+}
+
+@Bench
+fun BenchRsFecRecover(b: ^testing.Bench) {
+	let origPkts = List[List[U8]].WithCapacity(16)
+	let origViews = List[Slice[U8]].WithCapacity(16)
+	var i: I64 = 0
+	for i < 16 {
+		let p = MakeTestRtp((100 + i) as U16, (90000 + i * 3000) as U32, 0x7777u32, 1024, (i + 1) as U8)
+		origPkts.Push(p)
+		origViews.Push(p.AsSlice())
+		i += 1
+	}
+	let fecWire = match EncodeMediaFecGroup(1u16, origViews.AsSlice(), 4) {
+		.Ok(v) => v
+		.Err(_) => panic "fec encode failed"
+	}
+	let received = List[Slice[U8]].WithCapacity(16)
+	i = 0
+	for i < 20 {
+		if i != 1 && i != 2 && i != 7 && i != 15 {
+			received.Push(fecWire[i].AsSlice())
+		}
+		i += 1
+	}
+	b.SetBytes(16 * 1036)
+	b.Iter { =>
+		let rec = match RecoverMediaFecGroup(1u16, 16, 4, received.AsSlice()) {
+			.Ok(v) => v
+			.Err(_) => panic "fec recover failed"
+		}
+		b.Keep(rec[1].Len())
+	}
+}

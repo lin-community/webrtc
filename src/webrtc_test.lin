@@ -1,0 +1,1474 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.crypto
+import std.hash
+import std.testing
+
+fun MakeSeed32(tag: U8) -> Array[U8, 32] {
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = (tag as I64 * 31 + i * 17 + 5 & 0xFF) as U8
+		i += 1
+	}
+	out
+}
+
+fun MakeTestOfferSdp(ufrag: String, pwd: String, fpSha256: String, ssrc: U32, dir: String) -> String {
+	"v=0\r\n" + "o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n" + "s=-\r\n" + "t=0 0\r\n" +
+		"a=group:BUNDLE 0 1\r\n" + "a=msid-semantic: WMS\r\n" +
+		"m=video 9 UDP/TLS/RTP/SAVPF 96\r\n" + "c=IN IP4 0.0.0.0\r\n" + "a=mid:0\r\n" +
+		"a=ice-ufrag:" + ufrag + "\r\n" + "a=ice-pwd:" + pwd + "\r\n" +
+		"a=ice-options:trickle\r\n" + "a=fingerprint:sha-256 " + fpSha256 + "\r\n" +
+		"a=setup:actpass\r\n" + "a=" + dir + "\r\n" + "a=rtcp-mux\r\n" +
+		"a=rtpmap:96 H264/90000\r\n" +
+		"a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n" +
+		"a=rtcp-fb:96 nack\r\n" + "a=rtcp-fb:96 nack pli\r\n" + "a=rtcp-fb:96 ccm fir\r\n" +
+		"a=ssrc:" + FormatU32(ssrc) + " cname:pub-video\r\n" +
+		"a=candidate:1 1 udp 2122260223 192.0.2.10 51234 typ host\r\n" +
+		"m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" + "c=IN IP4 0.0.0.0\r\n" + "a=mid:1\r\n" +
+		"a=ice-ufrag:" + ufrag + "\r\n" + "a=ice-pwd:" + pwd + "\r\n" +
+		"a=ice-options:trickle\r\n" + "a=fingerprint:sha-256 " + fpSha256 + "\r\n" +
+		"a=setup:actpass\r\n" + "a=" + dir + "\r\n" + "a=rtcp-mux\r\n" +
+		"a=rtpmap:111 opus/48000/2\r\n" + "a=fmtp:111 minptime=10;useinbandfec=1\r\n"
+}
+
+fun MakeTestRtp(seq: U16, ts: U32, ssrc: U32, payloadLen: I64, seed: U8) -> List[U8] {
+	let pay = List[U8].WithCapacity(payloadLen)
+	var i: I64 = 0
+	for i < payloadLen {
+		pay.Push((seed as I64 + i * 13 & 0xFF) as U8)
+		i += 1
+	}
+	EncodeRtpPacket(RtpPacket{
+		marker: true
+		payloadType: 96u8
+		seq: seq
+		timestamp: ts
+		ssrc: ssrc
+		payload: pay
+	})
+}
+
+@Test
+fun TestCryptoVectorsSha1HmacAes128(t: ^testing.Test) {
+	// FIPS 180-4 SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+	let shaAbc = Sha1("abc".Bytes())
+	t.Equal(BytesToLowerHex(shaAbc.AsSlice()), "a9993e364706816aba3e25717850c26c9cd0d89d")
+
+	// RFC 2202 test case 2: HMAC-SHA1("Jefe", "what do ya want for nothing?")
+	let mac = HmacSha1("Jefe".Bytes(), "what do ya want for nothing?".Bytes())
+	t.Equal(BytesToLowerHex(mac.AsSlice()), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79")
+
+	// FIPS 197 Appendix B AES-128 block test vector
+	let keyBytes: Array[U8, 16] = [
+		0x2bu8, 0x7eu8, 0x15u8, 0x16u8, 0x28u8, 0xaeu8, 0xd2u8, 0xa6u8, 0xabu8, 0xf7u8, 0x15u8,
+		0x88u8, 0x09u8, 0xcfu8, 0x4fu8, 0x3cu8,
+	]
+	let plainBlk: Array[U8, 16] = [
+		0x32u8, 0x43u8, 0xf6u8, 0xa8u8, 0x88u8, 0x5au8, 0x30u8, 0x8du8, 0x31u8, 0x31u8, 0x98u8,
+		0xa2u8, 0xe0u8, 0x37u8, 0x07u8, 0x34u8,
+	]
+	let aes = match Aes128Key.New(keyBytes.AsSlice()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let ct = aes.EncryptBlock(plainBlk)
+	t.Equal(BytesToLowerHex(ct.AsSlice()), "3925841d02dc09fbdc118597196a0b32")
+
+	// RFC 3711 Appendix B.3 SRTP key derivation test vector
+	let masterKey: Array[U8, 16] = [
+		0xE1u8, 0xF9u8, 0x7Au8, 0x0Du8, 0x3Eu8, 0x01u8, 0x8Bu8, 0xE0u8, 0xD6u8, 0x4Fu8, 0xA3u8,
+		0x2Cu8, 0x06u8, 0xDEu8, 0x41u8, 0x39u8,
+	]
+	let masterSalt: Array[U8, 14] = [
+		0x0Eu8, 0xC6u8, 0x75u8, 0xADu8, 0x49u8, 0x8Au8, 0xFEu8, 0xEBu8, 0xB6u8, 0x96u8, 0x0Bu8,
+		0x3Au8, 0xABu8, 0xE6u8,
+	]
+	let encKey = match DeriveSrtpSessionKey(masterKey.AsSlice(), masterSalt.AsSlice(), 0x00u8, 16) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToLowerHex(encKey.AsSlice()), "c61e7a93744f39ee10734afe3ff7a087")
+	let saltKey = match DeriveSrtpSessionKey(masterKey.AsSlice(), masterSalt.AsSlice(), 0x02u8, 14) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToLowerHex(saltKey.AsSlice()), "30cbbc08863d8c85d49db34a9ae1")
+	let authKey = match DeriveSrtpSessionKey(masterKey.AsSlice(), masterSalt.AsSlice(), 0x01u8, 20) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToLowerHex(authKey.AsSlice()), "cebe321f6ff7716b6fd4ab49af256a156d38baa4")
+}
+
+@Test
+fun TestStunIceLiteAndAdversarialIntegrity(t: ^testing.Test) {
+	let txId: Array[U8, 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+	let localUfrag = "srvu1234"
+	let localPwd = "serverpassword1234567890"
+	let remUfrag = "cliu5678"
+	let remPwd = "clientpassword0987654321"
+	let srvAddr = StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+	let peerV4 = StunAddr.NewV4(198u8, 51u8, 100u8, 42u8, 45678u16)
+	let peerV6 = StunAddr.V6(
+		[
+			0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+			0x07u8,
+		],
+		54321u16,
+	)
+
+	var agent = match IceLiteAgent.New(localUfrag, localPwd, remUfrag, remPwd, [IceCandidate.HostUdp("1", srvAddr)]) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Anti-amplification: unverified peer cannot receive > 3x received bytes
+	t.Assert(!agent.CanSendTo(peerV4, 100))
+	_ = agent.RecordInbound(peerV4, 40)
+	t.Assert(agent.CanSendTo(peerV4, 120))
+	t.Assert(!agent.CanSendTo(peerV4, 121))
+	t.Assert(agent.RecordOutbound(peerV4, 121).IsErr())
+
+	// Valid IPv4 Binding Request with USE-CANDIDATE
+	let reqPkt = match BuildIceBindingRequest(txId, localUfrag, remUfrag, localPwd, 1853824767u32, 0xAABBCCDDu64, true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(IsStunPacket(reqPkt.AsSlice()))
+
+	// Forged MESSAGE-INTEGRITY (with freshly valid FINGERPRINT!) must specifically fail MESSAGE-INTEGRITY
+	let badIntegrity = CloneBytes(reqPkt.AsSlice())
+	badIntegrity[badIntegrity.Len() - 12] ^= 0x55u8
+	let fpOff = badIntegrity.Len() - 8
+	let recomputedFp = hash.Crc32(badIntegrity.AsSlice()[0..fpOff]) ^ STUN_FINGERPRINT_XOR
+	PutU32Be(badIntegrity.AsSlice(), fpOff + 4, recomputedFp)
+	match ParseStunMessage(badIntegrity.AsSlice(), .Some(localPwd.Bytes()), true, true) {
+		.Ok(_) => t.Fail("expected forged MESSAGE-INTEGRITY to fail")
+		.Err(e) => t.Equal(e.ToString(), "stun: MESSAGE-INTEGRITY verification failed")
+	}
+
+	// Forged FINGERPRINT must be rejected
+	let badFp = CloneBytes(reqPkt.AsSlice())
+	badFp[badFp.Len() - 1] ^= 0x01u8
+	t.Assert(ParseStunMessage(badFp.AsSlice(), .Some(localPwd.Bytes()), true, true).IsErr())
+
+	// Wrong password must fail MESSAGE-INTEGRITY
+	t.Assert(ParseStunMessage(reqPkt.AsSlice(), .Some("wrongpassword123456789012".Bytes()), true, true).IsErr())
+
+	// Valid request succeeds, verifies peer, nominates peer, and echoes XOR-MAPPED-ADDRESS (IPv4)
+	let respV4 = match agent.HandleBindingRequest(reqPkt.AsSlice(), peerV4) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(agent.IsPeerVerified(peerV4))
+	t.Assert(agent.CanSendTo(peerV4, 100000))
+	let mappedV4 = match VerifyIceBindingResponse(respV4.AsSlice(), txId, localPwd) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(mappedV4.Eq(peerV4))
+
+	// IPv6 XOR-MAPPED-ADDRESS roundtrip
+	let respV6 = match agent.HandleBindingRequest(reqPkt.AsSlice(), peerV6) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let mappedV6 = match VerifyIceBindingResponse(respV6.AsSlice(), txId, localPwd) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(mappedV6.Eq(peerV6))
+
+	// ICE-CONTROLLED sent to ICE-Lite server must yield 487 Role Conflict error response
+	var conflictReq = StunMessage.New(STUN_BINDING_REQUEST, txId)
+	conflictReq.username = .Some(localUfrag + ":" + remUfrag)
+	conflictReq.iceControlled = .Some(99u64)
+	let conflictWire = match EncodeStunMessage(conflictReq, .Some(localPwd.Bytes()), true) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let errResp = match agent.HandleBindingRequest(conflictWire.AsSlice(), peerV4) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let parsedErr = match ParseStunMessage(errResp.AsSlice(), .Some(localPwd.Bytes()), true, true) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(parsedErr.msgType as I64, STUN_BINDING_ERROR as I64)
+	match parsedErr.errorCode {
+		.Some(c) => t.Equal(c as I64, 487)
+		.None => t.Fail("expected 487 error code")
+	}
+}
+
+@Test
+fun TestSdpOfferAnswerAndAdversarialRejection(t: ^testing.Test) {
+	let cliId = DtlsIdentity.FromSeed(MakeSeed32(1u8), "client")
+	let srvId = DtlsIdentity.FromSeed(MakeSeed32(2u8), "server")
+	let rawOffer = MakeTestOfferSdp(
+		"ufrag123",
+		"pwd123456789012345678901",
+		cliId.fingerprintSha256,
+		0x11223344u32,
+		"sendonly",
+	) + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" + "c=IN IP4 0.0.0.0\r\n" + "a=mid:2\r\n" + "a=ice-ufrag:ufrag123\r\n" + "a=ice-pwd:pwd123456789012345678901\r\n" + "a=fingerprint:sha-256 " + cliId.fingerprintSha256 + "\r\n" + "a=setup:actpass\r\n"
+
+	let offer = match ParseSdp(rawOffer) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(offer.medias.Len(), 3)
+	t.Equal(offer.medias[2].kind, "application")
+	t.Equal(offer.groupBundleMids.Len(), 2)
+	t.Equal(offer.medias[0].rtcpFbs.Len(), 3)
+	t.Equal(offer.medias[0].ssrcs[0].ssrc as I64, 0x11223344)
+
+	let ansCfg = SdpAnswerConfig{
+		sessionId: "999888777"
+		localUfrag: "srvu9876"
+		localPwd: "srvpwd123456789012345678"
+		fingerprintSha256: srvId.fingerprintSha256
+		localCandidates: [IceCandidate.HostUdp("1", StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 50000u16))]
+		preferPassiveSetup: true
+		forcedDirection: .None
+		localSsrc: .Some(0x55667788u32)
+		localCname: "sfu-track"
+	}
+	let ans = match BuildIceLiteAnswer(offer, ansCfg) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ans.iceLite)
+	t.Assert(ans.medias[0].direction.Eq(.RecvOnly))
+	match ans.medias[0].setup {
+		.Some(st) => t.Assert(st.Eq(.Passive))
+		.None => t.Fail("missing answer setup")
+	}
+
+	// Roundtrip serialize -> parse
+	let wireAns = SerializeSdp(ans)
+	let reparsed = match ParseSdp(wireAns) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(reparsed.iceLite)
+	t.Equal(reparsed.medias.Len(), 3)
+	t.Equal(reparsed.medias[2].kind, "application")
+	t.Equal(reparsed.EffectiveFingerprint(0).value, srvId.fingerprintSha256)
+
+	// Adversarial: empty, malformed line, oversized (>64KB), missing fingerprint, short pwd
+	t.Assert(ParseSdp("").IsErr())
+	t.Assert(ParseSdp("v=0\r\nBADLINE\r\n").IsErr())
+	let huge = List[U8].WithCapacity(MAX_SDP_BYTES + 16)
+	var hi: I64 = 0
+	for hi < MAX_SDP_BYTES + 16 {
+		huge.Push(b'a')
+		hi += 1
+	}
+	t.Assert(ParseSdp(String.FromBytes(huge.AsSlice())).IsErr())
+
+	let noFpSdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:abcd\r\na=ice-pwd:1234567890123456789012\r\na=setup:actpass\r\n"
+	let parsedNoFp = match ParseSdp(noFpSdp) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(BuildIceLiteAnswer(parsedNoFp, ansCfg).IsErr())
+}
+
+@Test
+fun TestDtlsHandshakeFragmentsCookieFingerprintAndSrtpExport(t: ^testing.Test) {
+	// 1. Out-of-order handshake fragment reassembly
+	var reasm = DtlsFragmentReassembler.New()
+	let fullBody = StringToBytes("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	let frag2 = match EncodeDtlsHandshakeFragment(
+		DtlsHandshakeHeader{
+			msgType: DTLS_HS_CERTIFICATE
+			length: fullBody.Len() as U32
+			messageSeq: 7u16
+			fragmentOffset: 16u32
+			fragmentLength: (fullBody.Len() - 16) as U32
+		},
+		fullBody.AsSlice()[16..fullBody.Len()],
+	) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let frag1 = match EncodeDtlsHandshakeFragment(
+		DtlsHandshakeHeader{
+			msgType: DTLS_HS_CERTIFICATE
+			length: fullBody.Len() as U32
+			messageSeq: 7u16
+			fragmentOffset: 0u32
+			fragmentLength: 16u32
+		},
+		fullBody.AsSlice()[0..16],
+	) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let r1 = match reasm.Feed(frag2.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(r1.IsNone())
+	let r2 = match reasm.Feed(frag1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match r2 {
+		.Some(hs) => t.Equal(String.FromBytes(hs.body.AsSlice()), "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+		.None => t.Fail("expected reassembled handshake message")
+	}
+
+	// 2. Full DTLS handshake with HelloVerifyRequest cookie + SDP fingerprint pinning + EXTRACTOR-dtls_srtp
+	let cliId = DtlsIdentity.FromSeed(MakeSeed32(10u8), "client")
+	let srvId = DtlsIdentity.FromSeed(MakeSeed32(20u8), "server")
+	let cookieSecret = MakeSeed32(30u8)
+	let peerTag = "127.0.0.1:40000".Bytes()
+	let profiles: List[U16] = [SRTP_PROFILE_AEAD_AES_128_GCM, SRTP_PROFILE_AES128_CM_HMAC_SHA1_80]
+
+	var cli = match DtlsTransport.New(.Client, cliId, MakeSeed32(11u8), .Some(srvId.fingerprintSha256), profiles, cookieSecret, peerTag) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var srv = match DtlsTransport.New(.Server, srvId, MakeSeed32(21u8), .Some(cliId.fingerprintSha256), profiles, cookieSecret, peerTag) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// ClientHello (empty cookie) -> Server emits HelloVerifyRequest
+	let ch1 = match cli.StartClientHandshake() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(IsDtlsPacket(ch1.AsSlice()))
+	let hvrList = match srv.HandleDatagram(ch1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(hvrList.Len(), 1)
+
+	// Replay of ch1 must be rejected by epoch-0 anti-replay window
+	t.Assert(srv.HandleDatagram(ch1.AsSlice()).IsErr())
+
+	// Client processes HVR -> emits ClientHello with cookie
+	let ch2List = match cli.HandleDatagram(hvrList[0].AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(ch2List.Len(), 1)
+
+	// Adversarial: tampered cookie in ClientHello must be rejected with InvalidCookie
+	let badCookiePkt = CloneBytes(ch2List[0].AsSlice())
+	// Record header (13) + HS header (12) + ver(2) + rnd(32) + sidLen(1) + cookieLen(1) = offset 61
+	badCookiePkt[62] ^= 0xFFu8
+	var srvBad = match DtlsTransport.New(.Server, srvId, MakeSeed32(22u8), .Some(cliId.fingerprintSha256), profiles, cookieSecret, peerTag) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(srvBad.HandleDatagram(badCookiePkt.AsSlice()).IsErr())
+
+	// Server processes valid ClientHello -> ServerHello + Cert + ServerKeyExchange + ServerHelloDone
+	let srvFlight = match srv.HandleDatagram(ch2List[0].AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(srvFlight.Len(), 4)
+
+	// Adversarial: client expecting wrong SDP fingerprint must reject server Certificate!
+	let wrongId = DtlsIdentity.FromSeed(MakeSeed32(99u8), "attacker")
+	var cliWrongFp = match DtlsTransport.New(
+		.Client,
+		cliId,
+		MakeSeed32(11u8),
+		.Some(wrongId.fingerprintSha256),
+		profiles,
+		cookieSecret,
+		peerTag,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = cliWrongFp.StartClientHandshake()
+	_ = cliWrongFp.HandleDatagram(hvrList[0].AsSlice())
+	_ = cliWrongFp.HandleDatagram(srvFlight[0].AsSlice())
+	t.Assert(cliWrongFp.HandleDatagram(srvFlight[1].AsSlice()).IsErr())
+
+	// Normal client processes all 4 server flight records -> emits Cert + CKE + CCS + Finished
+	let cliFlight: List[List[U8]] = []
+	var si: I64 = 0
+	for si < srvFlight.Len() {
+		let out = match cli.HandleDatagram(srvFlight[si].AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		var oi: I64 = 0
+		for oi < out.Len() {
+			cliFlight.Push(out[oi])
+			oi += 1
+		}
+		si += 1
+	}
+	t.Equal(cliFlight.Len(), 4)
+
+	// Server processes client flight -> emits CCS + Finished, becomes Connected
+	let srvFinFlight: List[List[U8]] = []
+	var ci: I64 = 0
+	for ci < cliFlight.Len() {
+		let out = match srv.HandleDatagram(cliFlight[ci].AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		var oi: I64 = 0
+		for oi < out.Len() {
+			srvFinFlight.Push(out[oi])
+			oi += 1
+		}
+		ci += 1
+	}
+	t.Assert(srv.IsConnected())
+	t.Equal(srvFinFlight.Len(), 2)
+
+	// Client processes server CCS + Finished -> becomes Connected
+	var fi: I64 = 0
+	for fi < srvFinFlight.Len() {
+		_ = match cli.HandleDatagram(srvFinFlight[fi].AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		fi += 1
+	}
+	t.Assert(cli.IsConnected())
+
+	// RFC 5764 EXTRACTOR-dtls_srtp keys MUST match identically on client & server
+	let cExp = match cli.ExportSrtpKeyingMaterial() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let sExp = match srv.ExportSrtpKeyingMaterial() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(cExp.profile as I64, SRTP_PROFILE_AEAD_AES_128_GCM as I64)
+	t.Assert(crypto.ConstantTimeEq(cExp.clientMasterKey.AsSlice(), sExp.clientMasterKey.AsSlice()))
+	t.Assert(crypto.ConstantTimeEq(cExp.serverMasterKey.AsSlice(), sExp.serverMasterKey.AsSlice()))
+	t.Assert(crypto.ConstantTimeEq(cExp.clientMasterSalt.AsSlice(), sExp.clientMasterSalt.AsSlice()))
+	t.Assert(crypto.ConstantTimeEq(cExp.serverMasterSalt.AsSlice(), sExp.serverMasterSalt.AsSlice()))
+}
+
+fun RunSrtpProfileSuite(t: ^testing.Test, profile: SrtpProfile) {
+	let key: Array[U8, 16] = [
+		0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8, 0x98u8, 0xA9u8, 0xBAu8,
+		0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8,
+	]
+	let salt14: Array[U8, 14] = [
+		0xA1u8, 0xB2u8, 0xC3u8, 0xD4u8, 0xE5u8, 0xF6u8, 0x07u8, 0x18u8, 0x29u8, 0x3Au8, 0x4Bu8,
+		0x5Cu8, 0x6Du8, 0x7Eu8,
+	]
+	let saltSlice = salt14.AsSlice()[0..profile.SaltLen()]
+
+	var tx = match SrtpContext.New(profile, key.AsSlice(), saltSlice) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var rx = match SrtpContext.New(profile, key.AsSlice(), saltSlice) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Sequence wraparound across 0xFFFE -> 0xFFFF -> 0x0000 -> 0x0001 + out-of-order 0xFFFF!
+	let p1 = MakeTestRtp(65534u16, 1000u32, 0xCAFEBABEu32, 180, 1u8)
+	let p2 = MakeTestRtp(65535u16, 2000u32, 0xCAFEBABEu32, 180, 2u8)
+	let p3 = MakeTestRtp(0u16, 3000u32, 0xCAFEBABEu32, 180, 3u8)
+	let p4 = MakeTestRtp(1u16, 4000u32, 0xCAFEBABEu32, 180, 4u8)
+
+	let s1 = match tx.ProtectRtp(p1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let s2 = match tx.ProtectRtp(p2.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let s3 = match tx.ProtectRtp(p3.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let s4 = match tx.ProtectRtp(p4.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(tx.roc as I64, 1)
+
+	// Receive 65534, then 0 (triggers ROC=1), then out-of-order 65535 (uses ROC=0!), then 1 (ROC=1)
+	let u1 = match rx.UnprotectRtp(s1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(crypto.ConstantTimeEq(u1.AsSlice(), p1.AsSlice()))
+
+	let u3 = match rx.UnprotectRtp(s3.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(crypto.ConstantTimeEq(u3.AsSlice(), p3.AsSlice()))
+	t.Equal(rx.roc as I64, 1)
+
+	let u2 = match rx.UnprotectRtp(s2.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(crypto.ConstantTimeEq(u2.AsSlice(), p2.AsSlice()))
+
+	let u4 = match rx.UnprotectRtp(s4.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(crypto.ConstantTimeEq(u4.AsSlice(), p4.AsSlice()))
+
+	// Replay attack MUST fail
+	t.Assert(rx.UnprotectRtp(s3.AsSlice()).IsErr())
+	t.Assert(rx.UnprotectRtp(s2.AsSlice()).IsErr())
+
+	// Ciphertext & header tamper MUST fail without poisoning replay window
+	let p5 = MakeTestRtp(2u16, 5000u32, 0xCAFEBABEu32, 180, 5u8)
+	let s5 = match tx.ProtectRtp(p5.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let tamperedPayload = CloneBytes(s5.AsSlice())
+	tamperedPayload[20] ^= 0x01u8
+	t.Assert(rx.UnprotectRtp(tamperedPayload.AsSlice()).IsErr())
+	let tamperedHeader = CloneBytes(s5.AsSlice())
+	tamperedHeader[4] ^= 0x80u8
+	t.Assert(rx.UnprotectRtp(tamperedHeader.AsSlice()).IsErr())
+	// Original s5 still accepted because failed auth did not poison replay window!
+	let u5 = match rx.UnprotectRtp(s5.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(crypto.ConstantTimeEq(u5.AsSlice(), p5.AsSlice()))
+
+	// SRTCP roundtrip + tamper + replay check
+	let pli = EncodeRtcpPli(RtcpPli{ senderSsrc: 0x11112222u32; mediaSsrc: 0xCAFEBABEu32 })
+	let srtcp = match tx.ProtectRtcp(pli.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let badSrtcp = CloneBytes(srtcp.AsSlice())
+	badSrtcp[9] ^= 0x40u8
+	t.Assert(rx.UnprotectRtcp(badSrtcp.AsSlice()).IsErr())
+
+	let plainRtcp = match rx.UnprotectRtcp(srtcp.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(crypto.ConstantTimeEq(plainRtcp.AsSlice(), pli.AsSlice()))
+	t.Assert(rx.UnprotectRtcp(srtcp.AsSlice()).IsErr()) // SRTCP replay rejected!
+}
+
+@Test
+fun TestSrtpBothProfilesRocWrapReplayAndTamper(t: ^testing.Test) {
+	RunSrtpProfileSuite(t, .AeadAes128Gcm)
+	RunSrtpProfileSuite(t, .Aes128CmHmacSha1_80)
+}
+
+@Test
+fun TestRtcpNackPliFirAndRsFecLossRecovery(t: ^testing.Test) {
+	// 1. NACK PID + BLP roundtrip including wraparound
+	let missing: List[U16] = [65534u16, 65535u16, 0u16, 2u16, 100u16, 105u16]
+	let nack = RtcpNack.FromMissingSeqs(0x1111u32, 0x2222u32, missing.AsSlice())
+	let nackWire = match EncodeRtcpNack(nack) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(IsRtcpPacket(nackWire.AsSlice()))
+	let decNack = match DecodeRtcpNack(nackWire.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let expanded = decNack.ExpandSeqs()
+	t.Equal(expanded.Len(), missing.Len())
+	var i: I64 = 0
+	for i < missing.Len() {
+		t.Equal(expanded[i] as I64, missing[i] as I64)
+		i += 1
+	}
+
+	// 2. PLI & FIR roundtrip
+	let pliWire = EncodeRtcpPli(RtcpPli{ senderSsrc: 0xAAAu32; mediaSsrc: 0xBBBu32 })
+	let decPli = match DecodeRtcpPli(pliWire.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(decPli.senderSsrc as I64, 0xAAA)
+	t.Equal(decPli.mediaSsrc as I64, 0xBBB)
+
+	let firWire = match EncodeRtcpFir(RtcpFir{
+		senderSsrc: 0x100u32
+		mediaSsrc: 0x200u32
+		entries: [FirEntry{ ssrc: 0x200u32; seqNr: 42u8 }]
+	}) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let decFir = match DecodeRtcpFir(firWire.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(decFir.entries.Len(), 1)
+	t.Equal(decFir.entries[0].seqNr as I64, 42)
+
+	// 3. RS-FEC 20% packet loss recovery (16 data + 4 parity = 20 packets; drop 4 = 20% > 15%!)
+	let origPkts = List[List[U8]].WithCapacity(16)
+	let origViews = List[Slice[U8]].WithCapacity(16)
+	i = 0
+	for i < 16 {
+		let p = MakeTestRtp((1000 + i) as U16, (90000 + i * 3000) as U32, 0x7777u32, 900 + i * 17, (i + 3) as U8)
+		origPkts.Push(p)
+		origViews.Push(p.AsSlice())
+		i += 1
+	}
+	let fecWire = match EncodeMediaFecGroup(7u16, origViews.AsSlice(), 4) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(fecWire.Len(), 20)
+
+	// Drop 4 packets (indices 1, 2, 7, 15 -> 20% total loss including a burst!)
+	let received = List[Slice[U8]].WithCapacity(16)
+	i = 0
+	for i < 20 {
+		if i != 1 && i != 2 && i != 7 && i != 15 {
+			received.Push(fecWire[i].AsSlice())
+		}
+		i += 1
+	}
+	let recovered = match RecoverMediaFecGroup(7u16, 16, 4, received.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(recovered.Len(), 16)
+	i = 0
+	for i < 16 {
+		t.Assert(crypto.ConstantTimeEq(recovered[i].AsSlice(), origPkts[i].AsSlice()))
+		i += 1
+	}
+}
+
+struct TestSrtpPair {
+	sendCtx: SrtpContext
+	recvCtx: SrtpContext
+}
+
+fun DriveClientHandshakeThroughServer(
+	t: ^testing.Test,
+	srv: ^WhipWhepServer,
+	sessionId: String,
+	peer: StunAddr,
+	cli: ^DtlsTransport,
+) -> TestSrtpPair {
+	let ch1 = match cli.StartClientHandshake() {
+		.Ok(v) => v
+		.Err(e) => panic ("client hello failed: " + e.ToString())
+	}
+	let r1 = match srv.ProcessUdpPacket(sessionId, ch1.AsSlice(), peer) {
+		.Ok(v) => v
+		.Err(e) => panic ("srv hvr failed: " + e.ToString())
+	}
+	let ch2List = match cli.HandleDatagram(r1.repliesToSender[0].AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic ("cli hvr failed: " + e.ToString())
+	}
+	let r2 = match srv.ProcessUdpPacket(sessionId, ch2List[0].AsSlice(), peer) {
+		.Ok(v) => v
+		.Err(e) => panic ("srv flight failed: " + e.ToString())
+	}
+	let cliFlight: List[List[U8]] = []
+	var i: I64 = 0
+	for i < r2.repliesToSender.Len() {
+		let out = match cli.HandleDatagram(r2.repliesToSender[i].AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic ("cli srv-flight failed: " + e.ToString())
+		}
+		var j: I64 = 0
+		for j < out.Len() {
+			cliFlight.Push(out[j])
+			j += 1
+		}
+		i += 1
+	}
+	let srvFin: List[List[U8]] = []
+	i = 0
+	for i < cliFlight.Len() {
+		let out = match srv.ProcessUdpPacket(sessionId, cliFlight[i].AsSlice(), peer) {
+			.Ok(v) => v
+			.Err(e) => panic ("srv cli-flight failed: " + e.ToString())
+		}
+		var j: I64 = 0
+		for j < out.repliesToSender.Len() {
+			srvFin.Push(out.repliesToSender[j])
+			j += 1
+		}
+		i += 1
+	}
+	i = 0
+	for i < srvFin.Len() {
+		_ = match cli.HandleDatagram(srvFin[i].AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => panic ("cli fin failed: " + e.ToString())
+		}
+		i += 1
+	}
+	t.Assert(cli.IsConnected())
+	let exp = match cli.ExportSrtpKeyingMaterial() {
+		.Ok(e) => e
+		.Err(e) => panic ("export failed: " + e.ToString())
+	}
+	let prof = match SrtpProfile.FromDtlsId(exp.profile) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	// Client sends with clientMasterKey, receives with serverMasterKey
+	let sendCtx = match SrtpContext.New(prof, exp.clientMasterKey.AsSlice(), exp.clientMasterSalt.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let recvCtx = match SrtpContext.New(prof, exp.serverMasterKey.AsSlice(), exp.serverMasterSalt.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	TestSrtpPair{ sendCtx: sendCtx; recvCtx: recvCtx }
+}
+
+@Test
+fun TestWhipWhepLifecycleAndSfuFanout(t: ^testing.Test) {
+	let srvId = DtlsIdentity.FromSeed(MakeSeed32(50u8), "whip-sfu")
+	let pubId = DtlsIdentity.FromSeed(MakeSeed32(51u8), "publisher")
+	let sub1Id = DtlsIdentity.FromSeed(MakeSeed32(52u8), "sub1")
+	let sub2Id = DtlsIdentity.FromSeed(MakeSeed32(53u8), "sub2")
+	let cookieSec = MakeSeed32(54u8)
+
+	let srv = box WhipWhepServer.New(WhipWhepConfig{
+		bearerToken: "super-secret-whip-token"
+		iceAddr: StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 40000u16)
+		identity: srvId
+		cookieSecret: cookieSec
+		preferredProfile: .AeadAes128Gcm
+		maxSessions: 16
+	})
+
+	// Unauthorized request -> 401
+	let unauthResp = srv.HandleHttp(WhipHttpRequest{
+		method: "POST"
+		path: "/whip"
+		authorization: "Bearer wrong-token"
+		contentType: "application/sdp"
+		ifMatch: ""
+		body: ""
+	})
+	t.Equal(unauthResp.status, 401)
+
+	// Wrong Content-Type -> 415
+	let badCtResp = srv.HandleHttp(WhipHttpRequest{
+		method: "POST"
+		path: "/whip"
+		authorization: "Bearer super-secret-whip-token"
+		contentType: "application/json"
+		ifMatch: ""
+		body: "{}"
+	})
+	t.Equal(badCtResp.status, 415)
+
+	// 1. POST /whip/live -> 201 Created
+	let pubOffer = MakeTestOfferSdp(
+		"pubu1234",
+		"pubpwd123456789012345678",
+		pubId.fingerprintSha256,
+		0x10101010u32,
+		"sendonly",
+	)
+	let whipResp = srv.HandleHttp(WhipHttpRequest{
+		method: "POST"
+		path: "/whip/live"
+		authorization: "Bearer super-secret-whip-token"
+		contentType: "application/sdp"
+		ifMatch: ""
+		body: pubOffer
+	})
+	t.Equal(whipResp.status, 201)
+	t.Assert(StartsWithStr(whipResp.location, "/whip/pub-"))
+	t.Assert(whipResp.etag.Len() > 2)
+	let pubSessionId = whipResp.location.Slice(6, whipResp.location.Len())
+	let whipAns = match ParseSdp(whipResp.body) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Complete publisher ICE + DTLS
+	let pubPeer = StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 51001u16)
+	let tx1: Array[U8, 12] = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+	let pubStun = match BuildIceBindingRequest(
+		tx1,
+		whipAns.EffectiveIceUfrag(0),
+		"pubu1234",
+		whipAns.EffectiveIcePwd(0),
+		1000u32,
+		1u64,
+		true,
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match srv.ProcessUdpPacket(pubSessionId, pubStun.AsSlice(), pubPeer) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pubCliDtls = box (match DtlsTransport.New(
+		.Client,
+		pubId,
+		MakeSeed32(61u8),
+		.Some(srvId.fingerprintSha256),
+		[SRTP_PROFILE_AEAD_AES_128_GCM],
+		cookieSec,
+		pubSessionId.Bytes(),
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	})
+	let pubSrtpPair = DriveClientHandshakeThroughServer(t, srv, pubSessionId, pubPeer, pubCliDtls)
+	var pubSendSrtp = pubSrtpPair.sendCtx
+
+	// 2. POST /whep/live for 2 independent subscribers + PATCH trickle ICE
+	let sub1Offer = MakeTestOfferSdp(
+		"sub1ufrg",
+		"sub1pwd12345678901234567",
+		sub1Id.fingerprintSha256,
+		0x20202020u32,
+		"recvonly",
+	)
+	let whep1 = srv.HandleHttp(WhipHttpRequest{
+		method: "POST"
+		path: "/whep/live"
+		authorization: "Bearer super-secret-whip-token"
+		contentType: "application/sdp"
+		ifMatch: ""
+		body: sub1Offer
+	})
+	t.Equal(whep1.status, 201)
+	let sub1IdStr = whep1.location.Slice(6, whep1.location.Len())
+	let whep1Ans = match ParseSdp(whep1.body) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// PATCH with wrong If-Match -> 412 Precondition Failed
+	let badPatch = srv.HandleHttp(WhipHttpRequest{
+		method: "PATCH"
+		path: whep1.location
+		authorization: "Bearer super-secret-whip-token"
+		contentType: "application/trickle-ice-sdpfrag"
+		ifMatch: #""wrong-etag""#
+		body: "a=candidate:2 1 udp 1000 198.51.100.2 50002 typ host\r\n"
+	})
+	t.Equal(badPatch.status, 412)
+
+	// Valid PATCH trickle ICE -> 204 No Content
+	let okPatch = srv.HandleHttp(WhipHttpRequest{
+		method: "PATCH"
+		path: whep1.location
+		authorization: "Bearer super-secret-whip-token"
+		contentType: "application/trickle-ice-sdpfrag"
+		ifMatch: whep1.etag
+		body: "a=candidate:2 1 udp 1000 198.51.100.2 50002 typ host\r\n"
+	})
+	t.Equal(okPatch.status, 204)
+
+	let sub2Offer = MakeTestOfferSdp(
+		"sub2ufrg",
+		"sub2pwd12345678901234567",
+		sub2Id.fingerprintSha256,
+		0x30303030u32,
+		"recvonly",
+	)
+	let whep2 = srv.HandleHttp(WhipHttpRequest{
+		method: "POST"
+		path: "/whep/live"
+		authorization: "Bearer super-secret-whip-token"
+		contentType: "application/sdp"
+		ifMatch: ""
+		body: sub2Offer
+	})
+	t.Equal(whep2.status, 201)
+	let sub2IdStr = whep2.location.Slice(6, whep2.location.Len())
+	let whep2Ans = match ParseSdp(whep2.body) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Complete ICE + DTLS for both subscribers
+	let sub1Peer = StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 52001u16)
+	let sub1Stun = match BuildIceBindingRequest(
+		tx1,
+		whep1Ans.EffectiveIceUfrag(0),
+		"sub1ufrg",
+		whep1Ans.EffectiveIcePwd(0),
+		1000u32,
+		2u64,
+		true,
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = srv.ProcessUdpPacket(sub1IdStr, sub1Stun.AsSlice(), sub1Peer)
+	let sub1Dtls = box (match DtlsTransport.New(
+		.Client,
+		sub1Id,
+		MakeSeed32(62u8),
+		.Some(srvId.fingerprintSha256),
+		[SRTP_PROFILE_AEAD_AES_128_GCM],
+		cookieSec,
+		sub1IdStr.Bytes(),
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	})
+	let sub1Srtp = DriveClientHandshakeThroughServer(t, srv, sub1IdStr, sub1Peer, sub1Dtls)
+	var sub1SendSrtp = sub1Srtp.sendCtx
+	var sub1RecvSrtp = sub1Srtp.recvCtx
+
+	let sub2Peer = StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 52002u16)
+	let sub2Stun = match BuildIceBindingRequest(
+		tx1,
+		whep2Ans.EffectiveIceUfrag(0),
+		"sub2ufrg",
+		whep2Ans.EffectiveIcePwd(0),
+		1000u32,
+		3u64,
+		true,
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = srv.ProcessUdpPacket(sub2IdStr, sub2Stun.AsSlice(), sub2Peer)
+	let sub2Dtls = box (match DtlsTransport.New(
+		.Client,
+		sub2Id,
+		MakeSeed32(63u8),
+		.Some(srvId.fingerprintSha256),
+		[SRTP_PROFILE_AEAD_AES_128_GCM],
+		cookieSec,
+		sub2IdStr.Bytes(),
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	})
+	let sub2Srtp = DriveClientHandshakeThroughServer(t, srv, sub2IdStr, sub2Peer, sub2Dtls)
+	var sub2RecvSrtp = sub2Srtp.recvCtx
+
+	// 3. Publisher sends SRTP packet -> SFU fans out to sub1 & sub2 with independent keys & SSRCs!
+	let pubPlain = MakeTestRtp(42u16, 90000u32, 0x10101010u32, 200, 77u8)
+	let pubProtected = match pubSendSrtp.ProtectRtp(pubPlain.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let fanoutRes = match srv.ProcessUdpPacket(pubSessionId, pubProtected.AsSlice(), pubPeer) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(fanoutRes.sfuFanout.Len(), 2)
+
+	let dec1 = match sub1RecvSrtp.UnprotectRtp(fanoutRes.sfuFanout[0].srtpPacket.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dec2 = match sub2RecvSrtp.UnprotectRtp(fanoutRes.sfuFanout[1].srtpPacket.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Payloads match publisher byte-for-byte, while SSRCs are independent!
+	t.Assert(crypto.ConstantTimeEq(dec1.AsSlice()[12..dec1.Len()], pubPlain.AsSlice()[12..pubPlain.Len()]))
+	t.Assert(crypto.ConstantTimeEq(dec2.AsSlice()[12..dec2.Len()], pubPlain.AsSlice()[12..pubPlain.Len()]))
+	t.Assert(ReadU32Be(dec1.AsSlice(), 8) != ReadU32Be(dec2.AsSlice(), 8))
+
+	// Subscriber 1 sends SRTCP PLI -> SFU forwards protected PLI for publisher
+	let subPli = EncodeRtcpPli(RtcpPli{ senderSsrc: 0x20202020u32; mediaSsrc: ReadU32Be(dec1.AsSlice(), 8) })
+	let subPliSrtcp = match sub1SendSrtp.ProtectRtcp(subPli.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let fbRes = match srv.ProcessUdpPacket(sub1IdStr, subPliSrtcp.AsSlice(), sub1Peer) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(fbRes.publisherFeedback.IsSome())
+
+	// Subscriber 1 sends SRTCP FIR -> SFU increments FIR count & forwards protected FIR
+	let subFir = match EncodeRtcpFir(RtcpFir{
+		senderSsrc: 0x20202020u32
+		mediaSsrc: ReadU32Be(dec1.AsSlice(), 8)
+		entries: [FirEntry{ ssrc: ReadU32Be(dec1.AsSlice(), 8); seqNr: 1u8 }]
+	}) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let subFirSrtcp = match sub1SendSrtp.ProtectRtcp(subFir.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let firRes = match srv.ProcessUdpPacket(sub1IdStr, subFirSrtcp.AsSlice(), sub1Peer) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(firRes.publisherFeedback.IsSome())
+	t.Equal(srv.sfu.tracks[0].pliRequestCount, 1)
+	t.Equal(srv.sfu.tracks[0].firRequestCount, 1)
+
+	// Subscriber 1 sends SRTCP NACK for seq=1 -> SFU retransmits cached RTP re-protected!
+	let subNack = match EncodeRtcpNack(RtcpNack.FromMissingSeqs(0x20202020u32, ReadU32Be(dec1.AsSlice(), 8), [1u16].AsSlice())) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let subNackSrtcp = match sub1SendSrtp.ProtectRtcp(subNack.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let nackRes = match srv.ProcessUdpPacket(sub1IdStr, subNackSrtcp.AsSlice(), sub1Peer) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(nackRes.repliesToSender.Len(), 1)
+
+	// DELETE /whep/<id> and DELETE /whip/<id> -> 200 OK
+	let delSub = srv.HandleHttp(WhipHttpRequest{
+		method: "DELETE"
+		path: whep1.location
+		authorization: "Bearer super-secret-whip-token"
+		contentType: ""
+		ifMatch: ""
+		body: ""
+	})
+	t.Equal(delSub.status, 200)
+	let delPub = srv.HandleHttp(WhipHttpRequest{
+		method: "DELETE"
+		path: whipResp.location
+		authorization: "Bearer super-secret-whip-token"
+		contentType: ""
+		ifMatch: ""
+		body: ""
+	})
+	t.Equal(delPub.status, 200)
+}
+
+@Test
+fun TestDtlsCmHmacNegotiationAndRtpExtensionAad(t: ^testing.Test) {
+	let cliId = DtlsIdentity.FromSeed(MakeSeed32(71u8), "cm-cli")
+	let srvId = DtlsIdentity.FromSeed(MakeSeed32(72u8), "cm-srv")
+	let cookieSec = MakeSeed32(73u8)
+	let peerTag = "10.0.0.1:12345".Bytes()
+
+	var cli = match DtlsTransport.New(
+		.Client,
+		cliId,
+		MakeSeed32(74u8),
+		.Some(srvId.fingerprintSha256),
+		[SRTP_PROFILE_AES128_CM_HMAC_SHA1_80],
+		cookieSec,
+		peerTag,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var srv = match DtlsTransport.New(
+		.Server,
+		srvId,
+		MakeSeed32(75u8),
+		.Some(cliId.fingerprintSha256),
+		[SRTP_PROFILE_AEAD_AES_128_GCM, SRTP_PROFILE_AES128_CM_HMAC_SHA1_80],
+		cookieSec,
+		peerTag,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let ch1 = match cli.StartClientHandshake() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let hvr = match srv.HandleDatagram(ch1.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let ch2 = match cli.HandleDatagram(hvr[0].AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let sFlight = match srv.HandleDatagram(ch2[0].AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let cFlight: List[List[U8]] = []
+	var i: I64 = 0
+	for i < sFlight.Len() {
+		let out = match cli.HandleDatagram(sFlight[i].AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		var j: I64 = 0
+		for j < out.Len() {
+			cFlight.Push(out[j])
+			j += 1
+		}
+		i += 1
+	}
+	let sFin: List[List[U8]] = []
+	i = 0
+	for i < cFlight.Len() {
+		let out = match srv.HandleDatagram(cFlight[i].AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		var j: I64 = 0
+		for j < out.Len() {
+			sFin.Push(out[j])
+			j += 1
+		}
+		i += 1
+	}
+	i = 0
+	for i < sFin.Len() {
+		_ = match cli.HandleDatagram(sFin[i].AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	t.Assert(cli.IsConnected() && srv.IsConnected())
+
+	let cExp = match cli.ExportSrtpKeyingMaterial() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let sExp = match srv.ExportSrtpKeyingMaterial() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(cExp.profile as I64, SRTP_PROFILE_AES128_CM_HMAC_SHA1_80 as I64)
+	t.Equal(cExp.clientMasterSalt.Len(), 14)
+
+	// Construct an RTP packet with CC=1 (1 CSRC) + X=1 (1-word RFC 3550 header extension) = 24-byte header
+	var tx = match SrtpContext.New(.Aes128CmHmacSha1_80, cExp.clientMasterKey.AsSlice(), cExp.clientMasterSalt.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var rx = match SrtpContext.New(.Aes128CmHmacSha1_80, sExp.clientMasterKey.AsSlice(), sExp.clientMasterSalt.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rtpExt = List[U8].WithCapacity(64)
+	rtpExt.Push(0x91u8) // V=2, P=0, X=1, CC=1
+	rtpExt.Push(0xE0u8) // M=1, PT=96
+	PushU16Be(rtpExt, 77u16)
+	PushU32Be(rtpExt, 180000u32)
+	PushU32Be(rtpExt, 0x12345678u32)
+	PushU32Be(rtpExt, 0x99887766u32) // CSRC[0]
+	PushU16Be(rtpExt, 0xBEDEu16) // RFC 5285 one-byte header extension profile
+	PushU16Be(rtpExt, 1u16) // 1 32-bit word extension body
+	PushU32Be(rtpExt, 0x10AA20BBu32)
+	rtpExt.AppendSlice("video-frame-payload-with-ext".Bytes())
+
+	let prot = match tx.ProtectRtp(rtpExt.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Tampering with the extension header word MUST fail authentication
+	let tamperedExt = CloneBytes(prot.AsSlice())
+	tamperedExt[21] ^= 0xFFu8
+	t.Assert(rx.UnprotectRtp(tamperedExt.AsSlice()).IsErr())
+
+	let unprot = match rx.UnprotectRtp(prot.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(crypto.ConstantTimeEq(unprot.AsSlice(), rtpExt.AsSlice()))
+}
