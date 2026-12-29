@@ -1,8 +1,8 @@
-# webrtc-lite
+# webrtc
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin WebRTC-Lite **WHIP / WHEP & SFU** protocol core (`v0.1.0`, `Lin >= 0.22.0`) — 100% safe Lin (`0 unsafe`, `0 FFI`), cross-compiling cleanly to native (`aarch64-macos`, `x86_64-linux`) and `wasm32-wasi`.
+Pure-Lin WebRTC **WHIP / WHEP & SFU** protocol core (`v0.1.0`, `Lin >= 0.22.0`) — 100% safe Lin (`0 unsafe`, `0 FFI`), cross-compiling cleanly to native (`aarch64-macos`, `x86_64-linux`) and `wasm32-wasi`.
 
 ## Features
 
@@ -31,22 +31,22 @@ Pure-Lin WebRTC-Lite **WHIP / WHEP & SFU** protocol core (`v0.1.0`, `Lin >= 0.22
 
 ## Installation
 
-Add `webrtc-lite` to your `lin.toml` (requires `lin = ">=0.22.0"`):
+Add `webrtc` to your `lin.toml` (requires `lin = ">=0.22.0"`):
 
 ```toml
 [dependencies]
-webrtc_lite = { pkg = "lin-community/webrtc-lite", version = ">=0.1.0" }
+webrtc = { pkg = "lin-community/webrtc", version = ">=0.1.0" }
 ```
 
 ## Quick Start
 
 ```lin
-import webrtc_lite
+import webrtc
 
-let identity = webrtc_lite.DtlsIdentity.FromSeed(seedBytes, "webrtc-lite.local")
-let addr = webrtc_lite.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, "webrtc.local")
+let addr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
 
-var server = webrtc_lite.WhipWhepServer.New(webrtc_lite.WhipWhepConfig{
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
 	bearerToken: "secret-token"
 	iceAddr: addr
 	identity: identity

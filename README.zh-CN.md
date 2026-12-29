@@ -1,8 +1,8 @@
-# webrtc-lite
+# webrtc
 
 [English](README.md) | 简体中文
 
-纯 Lin WebRTC-Lite **WHIP / WHEP 与 SFU** 核心协议库（`v0.1.0`，`Lin >= 0.22.0`）——100% 安全 Lin（`0 unsafe`、`0 FFI`），可零警告交叉编译至原生平台（`aarch64-macos`、`x86_64-linux`）与 `wasm32-wasi`。
+纯 Lin WebRTC **WHIP / WHEP 与 SFU** 核心协议库（`v0.1.0`，`Lin >= 0.22.0`）——100% 安全 Lin（`0 unsafe`、`0 FFI`），可零警告交叉编译至原生平台（`aarch64-macos`、`x86_64-linux`）与 `wasm32-wasi`。
 
 ## 核心特性
 
@@ -35,18 +35,18 @@
 
 ```toml
 [dependencies]
-webrtc_lite = { pkg = "lin-community/webrtc-lite", version = ">=0.1.0" }
+webrtc = { pkg = "lin-community/webrtc", version = ">=0.1.0" }
 ```
 
 ## 快速上手
 
 ```lin
-import webrtc_lite
+import webrtc
 
-let identity = webrtc_lite.DtlsIdentity.FromSeed(seedBytes, "webrtc-lite.local")
-let addr = webrtc_lite.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, "webrtc.local")
+let addr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
 
-var server = webrtc_lite.WhipWhepServer.New(webrtc_lite.WhipWhepConfig{
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
 	bearerToken: "secret-token"
 	iceAddr: addr
 	identity: identity

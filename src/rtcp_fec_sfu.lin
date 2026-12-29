@@ -417,7 +417,7 @@ pub struct SfuRtcpAction {
 	pub publisherFeedbackSrtcp: ?List[U8]
 }
 
-/// 1-to-N WebRTC-Lite SFU router managing publisher tracks and independent per-subscriber SRTP sessions.
+/// 1-to-N WebRTC SFU router managing publisher tracks and independent per-subscriber SRTP sessions.
 pub struct SfuRouter {
 	pub tracks: List[SfuTrack]
 }

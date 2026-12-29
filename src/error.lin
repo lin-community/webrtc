@@ -1,7 +1,7 @@
-//! Error types and overflow-safe binary/string helpers for `webrtc-lite`.
+//! Error types and overflow-safe binary/string helpers for `webrtc`.
 //! 100% safe pure Lin: memory-safe, zero FFI.
 
-/// Categorized error kinds for all WebRTC-Lite subsystems.
+/// Categorized error kinds for all WebRTC subsystems.
 pub enum WebRtcErrorKind {
 	InvalidInput
 	TruncatedPacket
@@ -24,7 +24,7 @@ pub enum WebRtcErrorKind {
 	UnsupportedMediaType
 }
 
-/// Unified error type returned by `webrtc-lite` APIs.
+/// Unified error type returned by `webrtc` APIs.
 pub struct WebRtcError {
 	pub kind: WebRtcErrorKind
 	pub message: String

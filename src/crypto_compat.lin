@@ -277,7 +277,7 @@ def Aes128Key {
 	/// Expands a 16-byte AES-128 key.
 	pub fun New(key: Slice[U8]) -> Aes128Key ! WebRtcError {
 		if key.Len() != 16 {
-			return .Err(NewWebRtcError(.CryptoFailed, "webrtc-lite: AES-128 key must be 16 bytes"))
+			return .Err(NewWebRtcError(.CryptoFailed, "webrtc: AES-128 key must be 16 bytes"))
 		}
 		var rk: Array[U8, 176] = Array.Zero()
 		var i: I64 = 0
@@ -501,19 +501,19 @@ fun HexNibble(b: U8) -> I64 {
 /// Strictly parses a 95-character colon-separated SHA-256 fingerprint (`AA:BB:...`) into 32 bytes.
 pub fun ParseSha256Fingerprint(fp: String) -> Array[U8, 32] ! WebRtcError {
 	if fp.Len() != 95 {
-		return .Err(NewWebRtcError(.InvalidSdp, "webrtc-lite: SHA-256 fingerprint must be 95 characters"))
+		return .Err(NewWebRtcError(.InvalidSdp, "webrtc: SHA-256 fingerprint must be 95 characters"))
 	}
 	var out: Array[U8, 32] = Array.Zero()
 	var i: I64 = 0
 	for i < 32 {
 		let base = i * 3
 		if i > 0 && fp.ByteAt(base - 1) != b':' {
-			return .Err(NewWebRtcError(.InvalidSdp, "webrtc-lite: malformed SHA-256 fingerprint separator"))
+			return .Err(NewWebRtcError(.InvalidSdp, "webrtc: malformed SHA-256 fingerprint separator"))
 		}
 		let hi = HexNibble(fp.ByteAt(base))
 		let lo = HexNibble(fp.ByteAt(base + 1))
 		if hi < 0 || lo < 0 {
-			return .Err(NewWebRtcError(.InvalidSdp, "webrtc-lite: invalid hex digit in SHA-256 fingerprint"))
+			return .Err(NewWebRtcError(.InvalidSdp, "webrtc: invalid hex digit in SHA-256 fingerprint"))
 		}
 		out[i] = ((hi << 4) | lo) as U8
 		i += 1

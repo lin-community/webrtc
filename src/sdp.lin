@@ -770,7 +770,7 @@ pub fun BuildIceLiteAnswer(offer: SdpSession, cfg: SdpAnswerConfig) -> SdpSessio
 						attrValue: if cfg.localCname.Len() > 0 {
 							cfg.localCname
 						} else {
-							"webrtc-lite"
+							"webrtc"
 						}
 					})
 				}
