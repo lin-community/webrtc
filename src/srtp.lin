@@ -244,11 +244,13 @@ pub struct SrtpContext {
 	rtpAesCm: Aes128Key
 	rtpAesGcm: crypto.AesGcm
 	rtpAuthKey: Array[U8, 20]
+	rtpAuthHmac: HmacSha1Key = HmacSha1Key{ ipadState: Array.Zero(); opadState: Array.Zero() }
 	rtpSalt14: Array[U8, 14]
 	rtpSalt12: Array[U8, 12]
 	rtcpAesCm: Aes128Key
 	rtcpAesGcm: crypto.AesGcm
 	rtcpAuthKey: Array[U8, 20]
+	rtcpAuthHmac: HmacSha1Key = HmacSha1Key{ ipadState: Array.Zero(); opadState: Array.Zero() }
 	rtcpSalt14: Array[U8, 14]
 	rtcpSalt12: Array[U8, 12]
 	pub roc: U32
@@ -316,16 +318,21 @@ def SrtpContext {
 			.Err(_) => return .Err(NewWebRtcError(.CryptoFailed, "srtp: SRTCP AES-GCM init failed"))
 		}
 
+		let rtpAuthHmac = HmacSha1Key.New(rtpAuthKey.AsSlice())
+		let rtcpAuthHmac = HmacSha1Key.New(rtcpAuthKey.AsSlice())
+
 		.Ok(SrtpContext{
 			profile: profile
 			rtpAesCm: rtpAesCm
 			rtpAesGcm: rtpAesGcm
 			rtpAuthKey: rtpAuthKey
+			rtpAuthHmac: rtpAuthHmac
 			rtpSalt14: rtpSalt14
 			rtpSalt12: rtpSalt12
 			rtcpAesCm: rtcpAesCm
 			rtcpAesGcm: rtcpAesGcm
 			rtcpAuthKey: rtcpAuthKey
+			rtcpAuthHmac: rtcpAuthHmac
 			rtcpSalt14: rtcpSalt14
 			rtcpSalt12: rtcpSalt12
 			roc: 0u32
@@ -343,6 +350,8 @@ def SrtpContext {
 		self.rtpAesGcm.Zeroize()
 		self.rtcpAesCm.Zeroize()
 		self.rtcpAesGcm.Zeroize()
+		self.rtpAuthHmac.Zeroize()
+		self.rtcpAuthHmac.Zeroize()
 		crypto.Zeroize(self.rtpAuthKey.AsSlice())
 		crypto.Zeroize(self.rtcpAuthKey.AsSlice())
 		crypto.Zeroize(self.rtpSalt14.AsSlice())
@@ -400,7 +409,7 @@ def SrtpContext {
 					((usedRoc >> 8u32) & 0xFFu32) as U8,
 					(usedRoc & 0xFFu32) as U8,
 				]
-				let mac = HmacSha1Two(self.rtpAuthKey.AsSlice(), dst.AsSlice(), rocBytes.AsSlice())
+				let mac = self.rtpAuthHmac.MacTwo(dst.AsSlice(), rocBytes.AsSlice())
 				dst.AppendSlice(mac.AsSlice()[0..10])
 			}
 		}
@@ -464,7 +473,7 @@ def SrtpContext {
 					((estRoc >> 8u32) & 0xFFu32) as U8,
 					(estRoc & 0xFFu32) as U8,
 				]
-				let expectedMac = HmacSha1Two(self.rtpAuthKey.AsSlice(), authPortion, rocBytes.AsSlice())
+				let expectedMac = self.rtpAuthHmac.MacTwo(authPortion, rocBytes.AsSlice())
 				if !crypto.ConstantTimeEq(expectedMac.AsSlice()[0..10], givenTag) {
 					return .Err(NewWebRtcError(.AuthFailed, "srtp: HMAC-SHA1-80 authentication failed"))
 				}
@@ -542,7 +551,7 @@ def SrtpContext {
 				self.rtcpAesCm.CtrXor(iv, body, encBody.AsSlice())
 				out.AppendSlice(encBody.AsSlice())
 				PushU32Be(out, eAndIndex)
-				let mac = HmacSha1(self.rtcpAuthKey.AsSlice(), out.AsSlice())
+				let mac = self.rtcpAuthHmac.Mac(out.AsSlice())
 				out.AppendSlice(mac.AsSlice()[0..10])
 				.Ok(out)
 			}
@@ -611,7 +620,7 @@ def SrtpContext {
 				if !self.rtcpReplay.Check(idx as U64) {
 					return .Err(NewWebRtcError(.ReplayDetected, "srtcp: replayed SRTCP index"))
 				}
-				let expectedMac = HmacSha1(self.rtcpAuthKey.AsSlice(), srtcp[0..authEnd])
+				let expectedMac = self.rtcpAuthHmac.Mac(srtcp[0..authEnd])
 				if !crypto.ConstantTimeEq(expectedMac.AsSlice()[0..10], srtcp[authEnd..srtcp.Len()]) {
 					return .Err(NewWebRtcError(.AuthFailed, "srtcp: HMAC-SHA1-80 auth failed"))
 				}

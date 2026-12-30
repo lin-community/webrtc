@@ -191,29 +191,42 @@ pub fun ParseDecimalU64(s: String, maxVal: U64) -> ?U64 {
 	.Some(acc)
 }
 
+/// Appends decimal ASCII representation of `v` directly into `out` with zero heap allocation.
+@Inline
+fun AppendDecimalU64(out: List[U8], v: U64) {
+	if v == 0u64 {
+		out.Push(b'0')
+		return
+	}
+	var digits: Array[U8, 24] = Array.Zero()
+	var pos: I64 = 24
+	var cur = v
+	for cur > 0u64 {
+		pos -= 1
+		digits[pos] = (b'0' as U64 + cur % 10u64) as U8
+		cur = cur / 10u64
+	}
+	out.AppendSlice(digits.AsSlice()[pos..24])
+}
+
 /// Formats a `U64` as decimal ASCII.
 pub fun FormatU64(v: U64) -> String {
 	if v == 0u64 {
 		return "0"
 	}
 	var digits: Array[U8, 24] = Array.Zero()
-	var n: I64 = 0
+	var pos: I64 = 24
 	var cur = v
 	for cur > 0u64 {
-		digits[n] = (b'0' as U64 + cur % 10u64) as U8
+		pos -= 1
+		digits[pos] = (b'0' as U64 + cur % 10u64) as U8
 		cur = cur / 10u64
-		n += 1
 	}
-	let out = List[U8].WithCapacity(n)
-	var i = n - 1
-	for i >= 0 {
-		out.Push(digits[i])
-		i -= 1
-	}
-	String.FromBytes(out.AsSlice())
+	String.FromBytes(digits.AsSlice()[pos..24])
 }
 
 /// Formats a `U32` as decimal ASCII.
+@Inline
 pub fun FormatU32(v: U32) -> String {
 	FormatU64(v as U64)
 }
@@ -226,31 +239,43 @@ pub fun FormatI64(v: I64) -> String {
 		} else {
 			-v as U64
 		}
-		return "-" + FormatU64(mag)
+		var digits: Array[U8, 24] = Array.Zero()
+		var pos: I64 = 24
+		var cur = mag
+		for cur > 0u64 {
+			pos -= 1
+			digits[pos] = (b'0' as U64 + cur % 10u64) as U8
+			cur = cur / 10u64
+		}
+		pos -= 1
+		digits[pos] = b'-'
+		return String.FromBytes(digits.AsSlice()[pos..24])
 	}
 	FormatU64(v as U64)
 }
 
 /// Formats a slice as lowercase hexadecimal ASCII.
 pub fun BytesToLowerHex(data: Slice[U8]) -> String {
-	let hex = "0123456789abcdef"
+	let hex = "0123456789abcdef".Bytes()
 	let out = List[U8].WithCapacity(data.Len() * 2)
 	var i: I64 = 0
 	for i < data.Len() {
 		let b = data[i]
-		out.Push(hex.ByteAt(((b >> 4u8) & 0x0Fu8) as I64))
-		out.Push(hex.ByteAt((b & 0x0Fu8) as I64))
+		out.Push(hex[((b >> 4u8) & 0x0Fu8) as I64])
+		out.Push(hex[(b & 0x0Fu8) as I64])
 		i += 1
 	}
 	String.FromBytes(out.AsSlice())
 }
 
 /// Trims leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`).
+@Inline
 pub fun TrimAscii(s: String) -> String {
+	let bs = s.Bytes()
 	var start: I64 = 0
-	var end = s.Len()
+	var end = bs.Len()
 	for start < end {
-		let b = s.ByteAt(start)
+		let b = bs[start]
 		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
 			start += 1
 		} else {
@@ -258,7 +283,7 @@ pub fun TrimAscii(s: String) -> String {
 		}
 	}
 	for end > start {
-		let b = s.ByteAt(end - 1)
+		let b = bs[end - 1]
 		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
 			end -= 1
 		} else {
@@ -269,14 +294,18 @@ pub fun TrimAscii(s: String) -> String {
 }
 
 /// ASCII case-insensitive equality check.
+@Inline
 pub fun EqAsciiIgnoreCase(a: String, b: String) -> Bool {
-	if a.Len() != b.Len() {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	let n = ab.Len()
+	if n != bb.Len() {
 		return false
 	}
 	var i: I64 = 0
-	for i < a.Len() {
-		var ca = a.ByteAt(i)
-		var cb = b.ByteAt(i)
+	for i < n {
+		var ca = ab[i]
+		var cb = bb[i]
 		if ca >= b'A' && ca <= b'Z' {
 			ca = ca + 32u8
 		}
@@ -292,27 +321,19 @@ pub fun EqAsciiIgnoreCase(a: String, b: String) -> Bool {
 }
 
 /// Returns true if `s` starts with `prefix`.
+@Inline
 pub fun StartsWithStr(s: String, prefix: String) -> Bool {
-	let plen = prefix.Len()
-	if s.Len() < plen {
-		return false
-	}
-	var i: I64 = 0
-	for i < plen {
-		if s.ByteAt(i) != prefix.ByteAt(i) {
-			return false
-		}
-		i += 1
-	}
-	true
+	s.StartsWith(prefix)
 }
 
 /// Finds the first occurrence of ASCII byte `ch` starting from `fromIdx`, or `-1`.
+@Inline
 pub fun IndexByteFrom(s: String, ch: U8, fromIdx: I64) -> I64 {
+	let bs = s.Bytes()
 	var i = if fromIdx < 0 { 0 } else { fromIdx }
-	let n = s.Len()
+	let n = bs.Len()
 	for i < n {
-		if s.ByteAt(i) == ch {
+		if bs[i] == ch {
 			return i
 		}
 		i += 1
@@ -322,15 +343,16 @@ pub fun IndexByteFrom(s: String, ch: U8, fromIdx: I64) -> I64 {
 
 /// Splits `s` by a single ASCII space `b' '`, omitting empty segments.
 pub fun SplitSpaces(s: String) -> List[String] {
-	let out: List[String] = []
-	let n = s.Len()
+	let bs = s.Bytes()
+	let out = List[String].WithCapacity(4)
+	let n = bs.Len()
 	var i: I64 = 0
 	for i < n {
-		for i < n && (s.ByteAt(i) == b' ' || s.ByteAt(i) == b'\t') {
+		for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
 			i += 1
 		}
 		let start = i
-		for i < n && s.ByteAt(i) != b' ' && s.ByteAt(i) != b'\t' {
+		for i < n && bs[i] != b' ' && bs[i] != b'\t' {
 			i += 1
 		}
 		if i > start {

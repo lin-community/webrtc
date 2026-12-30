@@ -100,23 +100,33 @@ def StunAddr {
 	pub fun IpString(self) -> String {
 		match self {
 			.V4(ip, _) => {
-				FormatU64(ip[0] as U64) + "." + FormatU64(ip[1] as U64) + "." +
-					FormatU64(ip[2] as U64) + "." + FormatU64(ip[3] as U64)
+				let out = List[U8].WithCapacity(15)
+				AppendDecimalU64(out, ip[0] as U64)
+				out.Push(b'.')
+				AppendDecimalU64(out, ip[1] as U64)
+				out.Push(b'.')
+				AppendDecimalU64(out, ip[2] as U64)
+				out.Push(b'.')
+				AppendDecimalU64(out, ip[3] as U64)
+				String.FromBytes(out.AsSlice())
 			}
 			.V6(ip, _) => {
-				let hex = "0123456789abcdef"
-				let out = List[U8].WithCapacity(39)
+				let hex = "0123456789abcdef".Bytes()
+				var out: Array[U8, 39] = Array.Zero()
+				var pos: I64 = 0
 				var g: I64 = 0
 				for g < 8 {
 					if g > 0 {
-						out.Push(b':')
+						out[pos] = b':'
+						pos += 1
 					}
 					let b0 = ip[g * 2]
 					let b1 = ip[g * 2 + 1]
-					out.Push(hex.ByteAt(((b0 >> 4u8) & 0x0Fu8) as I64))
-					out.Push(hex.ByteAt((b0 & 0x0Fu8) as I64))
-					out.Push(hex.ByteAt(((b1 >> 4u8) & 0x0Fu8) as I64))
-					out.Push(hex.ByteAt((b1 & 0x0Fu8) as I64))
+					out[pos] = hex[((b0 >> 4u8) & 0x0Fu8) as I64]
+					out[pos + 1] = hex[(b0 & 0x0Fu8) as I64]
+					out[pos + 2] = hex[((b1 >> 4u8) & 0x0Fu8) as I64]
+					out[pos + 3] = hex[(b1 & 0x0Fu8) as I64]
+					pos += 4
 					g += 1
 				}
 				String.FromBytes(out.AsSlice())
@@ -311,16 +321,24 @@ pub fun EncodeStunMessage(msg: StunMessage, integrityKey: ?Slice[U8], addFingerp
 	}
 	match msg.iceControlling {
 		.Some(tb) => {
-			let b = List[U8].WithCapacity(8)
-			PushU64Be(b, tb)
+			let b: Array[U8, 8] = [
+				((tb >> 56u64) & 0xFFu64) as U8, ((tb >> 48u64) & 0xFFu64) as U8,
+				((tb >> 40u64) & 0xFFu64) as U8, ((tb >> 32u64) & 0xFFu64) as U8,
+				((tb >> 24u64) & 0xFFu64) as U8, ((tb >> 16u64) & 0xFFu64) as U8,
+				((tb >> 8u64) & 0xFFu64) as U8, (tb & 0xFFu64) as U8,
+			]
 			AppendStunAttr(out, STUN_ATTR_ICE_CONTROLLING, b.AsSlice())
 		}
 		.None => {}
 	}
 	match msg.iceControlled {
 		.Some(tb) => {
-			let b = List[U8].WithCapacity(8)
-			PushU64Be(b, tb)
+			let b: Array[U8, 8] = [
+				((tb >> 56u64) & 0xFFu64) as U8, ((tb >> 48u64) & 0xFFu64) as U8,
+				((tb >> 40u64) & 0xFFu64) as U8, ((tb >> 32u64) & 0xFFu64) as U8,
+				((tb >> 24u64) & 0xFFu64) as U8, ((tb >> 16u64) & 0xFFu64) as U8,
+				((tb >> 8u64) & 0xFFu64) as U8, (tb & 0xFFu64) as U8,
+			]
 			AppendStunAttr(out, STUN_ATTR_ICE_CONTROLLED, b.AsSlice())
 		}
 		.None => {}
@@ -489,10 +507,13 @@ pub fun ParseStunMessage(
 			match expectedKey {
 				.Some(key) => {
 					// RFC 5389 §15.4: header length adjusted up to and including MESSAGE-INTEGRITY (off + 24 - 20)
-					let hmacInput = CloneBytes(buf[0..off])
-					let adjustedLen = off + 24 - STUN_HEADER_LEN
-					PutU16Be(hmacInput.AsSlice(), 2, adjustedLen as U16)
-					let expectedMac = HmacSha1(key, hmacInput.AsSlice())
+					// Stream header[0..2] || adjustedLen[2] || packet[4..off] directly with zero heap allocation.
+					let adjustedLen = (off + 24 - STUN_HEADER_LEN) as U16
+					let lenBytes: Array[U8, 2] = [
+						((adjustedLen >> 8u16) & 0xFFu16) as U8,
+						(adjustedLen & 0xFFu16) as U8,
+					]
+					let expectedMac = HmacSha1Three(key, buf[0..2], lenBytes.AsSlice(), buf[4..off])
 					if !crypto.ConstantTimeEq(expectedMac.AsSlice(), val) {
 						return .Err(NewWebRtcError(.AuthFailed, "stun: MESSAGE-INTEGRITY verification failed"))
 					}
@@ -553,9 +574,36 @@ def IceCandidate {
 
 	/// Formats the candidate as an SDP `a=candidate:...` value (without leading `a=candidate:`).
 	pub fun ToSdpValue(self) -> String {
-		self.foundation + " " + FormatU64(self.component as U64) + " " + self.transport + " " +
-			FormatU32(self.priority) + " " + self.addr.IpString() + " " +
-			FormatU64(self.addr.Port() as U64) + " typ " + self.candType
+		let out = List[U8].WithCapacity(64)
+		out.AppendSlice(self.foundation.Bytes())
+		out.Push(b' ')
+		AppendDecimalU64(out, self.component as U64)
+		out.Push(b' ')
+		out.AppendSlice(self.transport.Bytes())
+		out.Push(b' ')
+		AppendDecimalU64(out, self.priority as U64)
+		out.Push(b' ')
+		match self.addr {
+			.V4(ip, port) => {
+				AppendDecimalU64(out, ip[0] as U64)
+				out.Push(b'.')
+				AppendDecimalU64(out, ip[1] as U64)
+				out.Push(b'.')
+				AppendDecimalU64(out, ip[2] as U64)
+				out.Push(b'.')
+				AppendDecimalU64(out, ip[3] as U64)
+				out.Push(b' ')
+				AppendDecimalU64(out, port as U64)
+			}
+			.V6(_, port) => {
+				out.AppendSlice(self.addr.IpString().Bytes())
+				out.Push(b' ')
+				AppendDecimalU64(out, port as U64)
+			}
+		}
+		out.AppendSlice(" typ ".Bytes())
+		out.AppendSlice(self.candType.Bytes())
+		String.FromBytes(out.AsSlice())
 	}
 }
 

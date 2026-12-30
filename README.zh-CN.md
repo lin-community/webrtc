@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin WebRTC **WHIP / WHEP 与 SFU** 核心协议库（`v0.1.0`，`Lin >= 0.22.0`）——100% 安全 Lin（`0 unsafe`、`0 FFI`），可零警告交叉编译至原生平台（`aarch64-macos`、`x86_64-linux`）与 `wasm32-wasi`。
+纯 Lin WebRTC **WHIP / WHEP 与 SFU** 核心协议库（`v0.1.1`，`Lin >= 0.22.0-rc.1`）——100% 安全 Lin（`0 unsafe`、`0 FFI`），可零警告交叉编译至全部 5 个目标（`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`、`js-none`）。
 
 ## 核心特性
 
@@ -35,7 +35,7 @@
 
 ```toml
 [dependencies]
-webrtc = { pkg = "lin-community/webrtc", version = ">=0.1.0" }
+webrtc = { pkg = "lin-community/webrtc", version = "^0.1.1" }
 ```
 
 ## 快速上手
@@ -61,15 +61,15 @@ let resp = server.HandleHttp(req)
 
 ## 基准测试
 
-在 `Lin 0.22.0-dev` 快照（native，commit `b7f3bdc`）上实测：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench --opt speed --samples 5 --time 200ms .`）上实测：
 
-| 基准项 | 耗时 | 吞吐 / 内存 |
-| --- | --- | --- |
-| `BenchSrtpGcmSealUnseal` | `1.4 us` | `807.5 MB/s`，`0 B` |
-| `BenchSrtpCmHmacSealUnseal` | `188.5 us` | `0 B` |
-| `BenchStunBindingIntegrity` | `4.9 us` | — |
-| `BenchSdpOfferAnswer` | `29.9 us` | — |
-| `BenchRsFecRecover` | `293.3 us` | — |
+| 基准项 | 0.1.0 | 0.1.1 | 提速 | 吞吐 / 内存 |
+| --- | ---: | ---: | ---: | --- |
+| `BenchSrtpGcmSealUnseal` | `1.4 us` | **`1.4 us`** | `1.01x` | `852.7 MB/s`，`0 B / 0 allocs` |
+| `BenchSrtpCmHmacSealUnseal` | `202.9 us` | **`32.9 us`** | **`6.17x`** | `35.1 MB/s`，`0 B / 0 allocs` |
+| `BenchStunBindingIntegrity` | `5.5 us` | **`3.8 us`** | **`1.45x`** | `24.9 MB/s`，`30 B / 1 alloc` |
+| `BenchSdpOfferAnswer` | `33.9 us` | **`16.2 us`** | **`2.09x`** | `60.8 MB/s`，`9.2 KB / 70 allocs` |
+| `BenchRsFecRecover` | `377.6 us` | **`284.1 us`** | **`1.33x`** | `55.6 MB/s`，`48.0 KB / 84 allocs` |
 
 ## 跨目标支持与状态说明
 

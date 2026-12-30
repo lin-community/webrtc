@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin WebRTC **WHIP / WHEP & SFU** protocol core (`v0.1.0`, `Lin >= 0.22.0`) — 100% safe Lin (`0 unsafe`, `0 FFI`), cross-compiling cleanly to native (`aarch64-macos`, `x86_64-linux`) and `wasm32-wasi`.
+Pure-Lin WebRTC **WHIP / WHEP & SFU** protocol core (`v0.1.1`, `Lin >= 0.22.0-rc.1`) — 100% safe Lin (`0 unsafe`, `0 FFI`), cross-compiling cleanly across all 5 targets (`native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, `js-none`).
 
 ## Features
 
@@ -35,7 +35,7 @@ Add `webrtc` to your `lin.toml` (requires `lin = ">=0.22.0"`):
 
 ```toml
 [dependencies]
-webrtc = { pkg = "lin-community/webrtc", version = ">=0.1.0" }
+webrtc = { pkg = "lin-community/webrtc", version = "^0.1.1" }
 ```
 
 ## Quick Start
@@ -61,15 +61,15 @@ let resp = server.HandleHttp(req)
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-dev` snapshot (native, commit `b7f3bdc`):
+Verified on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench --opt speed --samples 5 --time 200ms .`):
 
-| Benchmark | Time | Throughput / Memory |
-| --- | --- | --- |
-| `BenchSrtpGcmSealUnseal` | `1.4 us` | `807.5 MB/s`, `0 B` |
-| `BenchSrtpCmHmacSealUnseal` | `188.5 us` | `0 B` |
-| `BenchStunBindingIntegrity` | `4.9 us` | — |
-| `BenchSdpOfferAnswer` | `29.9 us` | — |
-| `BenchRsFecRecover` | `293.3 us` | — |
+| Benchmark | 0.1.0 | 0.1.1 | Speedup | Throughput / Memory |
+| --- | ---: | ---: | ---: | --- |
+| `BenchSrtpGcmSealUnseal` | `1.4 us` | **`1.4 us`** | `1.01x` | `852.7 MB/s`, `0 B / 0 allocs` |
+| `BenchSrtpCmHmacSealUnseal` | `202.9 us` | **`32.9 us`** | **`6.17x`** | `35.1 MB/s`, `0 B / 0 allocs` |
+| `BenchStunBindingIntegrity` | `5.5 us` | **`3.8 us`** | **`1.45x`** | `24.9 MB/s`, `30 B / 1 alloc` |
+| `BenchSdpOfferAnswer` | `33.9 us` | **`16.2 us`** | **`2.09x`** | `60.8 MB/s`, `9.2 KB / 70 allocs` |
+| `BenchRsFecRecover` | `377.6 us` | **`284.1 us`** | **`1.33x`** | `55.6 MB/s`, `48.0 KB / 84 allocs` |
 
 ## Cross-Target Support & Status
 
