@@ -1,0 +1,408 @@
+//! RFC 6464 Client-to-Mixer `ssrc-audio-level` RTP header extension parser/builder
+//! and Active Speaker Top-K tracker with dB hysteresis and hangover smoothing.
+
+/// RFC 6464 §3 RTP header extension URI for client-to-mixer audio level indication.
+pub const RTP_EXT_URI_AUDIO_LEVEL: String = "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
+
+/// Parsed RFC 6464 `ssrc-audio-level` 1-byte extension payload.
+/// `levelDbov` is in `0..=127` (`0` = loudest `0 dBov`, `127` = digital silence `-127 dBov`).
+pub struct AudioLevelExt {
+	pub voiceActivity: Bool
+	pub levelDbov: U8
+}
+
+/// Configuration for the Active Speaker Top-K tracker.
+pub struct ActiveSpeakerConfig {
+	/// Maximum number of simultaneous active speakers returned (`1..=32`, default `3`).
+	pub topK: I64
+	/// Levels strictly greater than this dBov value (quieter) are treated as silence (default `65`).
+	pub silenceThresholdDbov: U8
+	/// Require the RFC 6464 `V` (voice activity) bit to be set to count as active speech.
+	pub requireVoiceActivity: Bool
+	/// Extra dB advantage a challenger needs to immediately displace an incumbent speaker (default `6`).
+	pub hysteresisDb: U8
+	/// Milliseconds a louder challenger must sustain before displacing an incumbent below hysteresis (default `300`).
+	pub switchHoldMs: I64
+	/// Milliseconds an active speaker remains eligible during brief syllable pauses (default `1200`).
+	pub hangoverMs: I64
+	/// Maximum tracked participants to bound memory (default `256`).
+	pub maxParticipants: I64
+}
+
+def ActiveSpeakerConfig {
+	/// Returns production conference defaults (top-3 speakers, `-65 dBov` gate, `6 dB` hysteresis).
+	pub fun Default() -> ActiveSpeakerConfig {
+		ActiveSpeakerConfig{
+			topK: 3
+			silenceThresholdDbov: 65u8
+			requireVoiceActivity: true
+			hysteresisDb: 6u8
+			switchHoldMs: 300
+			hangoverMs: 1200
+			maxParticipants: 256
+		}
+	}
+}
+
+/// Public snapshot of a ranked active speaker.
+pub struct ActiveSpeakerEntry {
+	pub participantId: String
+	pub ssrc: U32
+	/// Smoothed audio level in dBov (`0` loudest .. `127` silent).
+	pub smoothedLevelDbov: U8
+	pub voiceActivity: Bool
+	pub lastActiveMs: I64
+}
+
+struct SpeakerSlot {
+	participantId: String
+	ssrc: U32
+	/// Fixed-point EWMA level scaled by 16 (`0..=2032`).
+	smoothedQ4: I64
+	voiceActivity: Bool
+	lastPacketMs: I64
+	lastActiveMs: I64
+	inTopK: Bool
+	challengerSinceMs: I64
+}
+
+/// Tracks per-participant RFC 6464 audio levels and computes a flicker-free Top-K speaker list.
+pub struct ActiveSpeakerTracker {
+	pub config: ActiveSpeakerConfig
+	slots: List[SpeakerSlot]
+	lastTopIds: List[String]
+}
+
+/// Encodes an RFC 6464 `ssrc-audio-level` byte (`bit 7 = V`, `bits 6..0 = level 0..=127`).
+@Inline
+pub fun EncodeAudioLevelByte(ext: AudioLevelExt) -> U8 {
+	let vBit: U8 = if ext.voiceActivity { 0x80u8 } else { 0u8 }
+	let lvl: U8 = if ext.levelDbov > 127u8 {
+		127u8
+	} else {
+		ext.levelDbov
+	}
+	vBit | lvl
+}
+
+/// Decodes a single RFC 6464 `ssrc-audio-level` payload byte.
+@Inline
+pub fun DecodeAudioLevelByte(b: U8) -> AudioLevelExt {
+	AudioLevelExt{ voiceActivity: (b & 0x80u8) != 0u8; levelDbov: b & 0x7Fu8 }
+}
+
+/// Parses an RFC 6464 `ssrc-audio-level` header extension from an RTP packet.
+/// Supports both RFC 8285 one-byte (`0xBEDE`) and two-byte (`0x1000`) header extensions.
+pub fun ParseRtpAudioLevel(rtp: Slice[U8], extId: U8) -> ?AudioLevelExt ! WebRtcError {
+	let spanOpt = try FindRtpHeaderExt(rtp, extId)
+	match spanOpt {
+		.None => .Ok(.None)
+		.Some(sp) => {
+			if sp.length != 1 {
+				return .Err(NewWebRtcError(.InvalidInput, "audio-level: RFC 6464 extension must be 1 byte"))
+			}
+			.Ok(.Some(DecodeAudioLevelByte(rtp[sp.offset])))
+		}
+	}
+}
+
+/// Builds an RTP packet carrying an RFC 6464 `ssrc-audio-level` one-byte header extension.
+pub fun BuildRtpWithAudioLevel(pkt: RtpPacket, extId: U8, ext: AudioLevelExt) -> List[U8] ! WebRtcError {
+	let raw: Array[U8, 1] = [EncodeAudioLevelByte(ext)]
+	BuildRtpWithOneByteExt(pkt, extId, raw.AsSlice())
+}
+
+def ActiveSpeakerTracker {
+	/// Creates a new `ActiveSpeakerTracker` with sanitized bounds from `config`.
+	pub fun New(config: ActiveSpeakerConfig) -> ActiveSpeakerTracker {
+		var cfg = config
+		if cfg.topK < 1 {
+			cfg.topK = 1
+		}
+		if cfg.topK > 32 {
+			cfg.topK = 32
+		}
+		if cfg.silenceThresholdDbov > 127u8 {
+			cfg.silenceThresholdDbov = 127u8
+		}
+		if cfg.maxParticipants < cfg.topK {
+			cfg.maxParticipants = cfg.topK
+		}
+		ActiveSpeakerTracker{ config: cfg; slots: []; lastTopIds: [] }
+	}
+
+	fun FindSlot(self, participantId: String) -> I64 {
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			if self.slots[i].participantId == participantId {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun EffectiveRankQ4(self, slot: SpeakerSlot, nowMs: I64) -> I64 {
+		// Lower dBov is louder. Incumbents receive a hysteresis bonus (subtracting dBov)
+		// unless a challenger has been consistently louder for `switchHoldMs`.
+		var score = slot.smoothedQ4
+		if slot.inTopK {
+			score -= self.config.hysteresisDb as I64 * 16
+		} else if slot.challengerSinceMs >= 0 && nowMs - slot.challengerSinceMs >= self.config.switchHoldMs {
+			// Sustained challenger bypasses hysteresis penalty.
+			score -= self.config.hysteresisDb as I64 * 16
+		}
+		score
+	}
+
+	/// Ingests an audio level sample for `participantId` at `nowMs`.
+	/// Returns `true` if the ordered Top-K active speaker set changed.
+	pub fun UpdateLevel(var self, participantId: String, ssrc: U32, ext: AudioLevelExt, nowMs: I64) -> Bool {
+		let clamped = if ext.levelDbov > 127u8 {
+			127u8
+		} else {
+			ext.levelDbov
+		}
+		let isSpeech = clamped <= self.config.silenceThresholdDbov &&
+			(!self.config.requireVoiceActivity || ext.voiceActivity)
+		let sampleQ4 = clamped as I64 * 16
+
+		let idx = self.FindSlot(participantId)
+		if idx < 0 {
+			if self.slots.Len() >= self.config.maxParticipants {
+				// Evict oldest inactive participant to keep table bounded.
+				var evictIdx: I64 = -1
+				var oldestMs = nowMs + 1
+				var i: I64 = 0
+				for i < self.slots.Len() {
+					if !self.slots[i].inTopK && self.slots[i].lastPacketMs < oldestMs {
+						oldestMs = self.slots[i].lastPacketMs
+						evictIdx = i
+					}
+					i += 1
+				}
+				if evictIdx < 0 {
+					return false
+				}
+				self.slots[evictIdx] = SpeakerSlot{
+					participantId: participantId
+					ssrc: ssrc
+					smoothedQ4: sampleQ4
+					voiceActivity: ext.voiceActivity
+					lastPacketMs: nowMs
+					lastActiveMs: if isSpeech { nowMs } else { -1000000 }
+					inTopK: false
+					challengerSinceMs: -1
+				}
+			} else {
+				self.slots.Push(SpeakerSlot{
+					participantId: participantId
+					ssrc: ssrc
+					smoothedQ4: sampleQ4
+					voiceActivity: ext.voiceActivity
+					lastPacketMs: nowMs
+					lastActiveMs: if isSpeech { nowMs } else { -1000000 }
+					inTopK: false
+					challengerSinceMs: -1
+				})
+			}
+		} else {
+			// Fast attack (alpha = 1/2 when getting louder), smoother release (alpha = 1/4).
+			let prev = self.slots[idx].smoothedQ4
+			let nextQ4 = if sampleQ4 < prev {
+				(prev + sampleQ4) / 2
+			} else {
+				(prev * 3 + sampleQ4) / 4
+			}
+			self.slots[idx].ssrc = ssrc
+			self.slots[idx].smoothedQ4 = nextQ4
+			self.slots[idx].voiceActivity = ext.voiceActivity
+			self.slots[idx].lastPacketMs = nowMs
+			if isSpeech {
+				self.slots[idx].lastActiveMs = nowMs
+			}
+		}
+
+		// Update challenger timers against the quietest current incumbent.
+		var worstIncumbentQ4: I64 = -1
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			if self.slots[i].inTopK && nowMs - self.slots[i].lastActiveMs <= self.config.hangoverMs {
+				if self.slots[i].smoothedQ4 > worstIncumbentQ4 {
+					worstIncumbentQ4 = self.slots[i].smoothedQ4
+				}
+			}
+			i += 1
+		}
+		i = 0
+		for i < self.slots.Len() {
+			if !self.slots[i].inTopK {
+				let eligible = nowMs - self.slots[i].lastActiveMs <= self.config.hangoverMs
+				if eligible && worstIncumbentQ4 >= 0 && self.slots[i].smoothedQ4 < worstIncumbentQ4 {
+					if self.slots[i].challengerSinceMs < 0 {
+						self.slots[i].challengerSinceMs = nowMs
+					}
+				} else {
+					self.slots[i].challengerSinceMs = -1
+				}
+			}
+			i += 1
+		}
+
+		// Recompute Top-K set deterministically.
+		let picked = self.SelectTopIndices(nowMs)
+		i = 0
+		for i < self.slots.Len() {
+			self.slots[i].inTopK = false
+			i += 1
+		}
+		let newTopIds = List[String].WithCapacity(picked.Len())
+		i = 0
+		for i < picked.Len() {
+			let sIdx = picked[i]
+			self.slots[sIdx].inTopK = true
+			self.slots[sIdx].challengerSinceMs = -1
+			newTopIds.Push(self.slots[sIdx].participantId)
+			i += 1
+		}
+
+		var changed = newTopIds.Len() != self.lastTopIds.Len()
+		if !changed {
+			i = 0
+			for i < newTopIds.Len() {
+				if newTopIds[i] != self.lastTopIds[i] {
+					changed = true
+					break
+				}
+				i += 1
+			}
+		}
+		self.lastTopIds = newTopIds
+		changed
+	}
+
+	/// Parses RFC 6464 `ssrc-audio-level` directly from an RTP packet and updates the tracker.
+	pub fun UpdateFromRtp(
+		var self,
+		participantId: String,
+		rtp: Slice[U8],
+		extId: U8,
+		nowMs: I64,
+	) -> Bool ! WebRtcError {
+		let extOpt = try ParseRtpAudioLevel(rtp, extId)
+		match extOpt {
+			.None => .Ok(false)
+			.Some(ext) => {
+				let ssrc = ReadU32Be(rtp, 8)
+				.Ok(self.UpdateLevel(participantId, ssrc, ext, nowMs))
+			}
+		}
+	}
+
+	fun SelectTopIndices(self, nowMs: I64) -> List[I64] {
+		let eligible: List[I64] = []
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			let s = self.slots[i]
+			if s.lastActiveMs >= 0 && nowMs - s.lastActiveMs <= self.config.hangoverMs {
+				eligible.Push(i)
+			}
+			i += 1
+		}
+		// Insertion sort by effective rank ascending (loudest first), deterministic tie-break by ssrc.
+		i = 1
+		for i < eligible.Len() {
+			let curIdx = eligible[i]
+			let curRank = self.EffectiveRankQ4(self.slots[curIdx], nowMs)
+			let curSsrc = self.slots[curIdx].ssrc
+			var j = i - 1
+			for j >= 0 {
+				let cmpIdx = eligible[j]
+				let cmpRank = self.EffectiveRankQ4(self.slots[cmpIdx], nowMs)
+				let cmpSsrc = self.slots[cmpIdx].ssrc
+				if curRank < cmpRank || (curRank == cmpRank && curSsrc < cmpSsrc) {
+					eligible[j + 1] = cmpIdx
+					j -= 1
+				} else {
+					break
+				}
+			}
+			eligible[j + 1] = curIdx
+			i += 1
+		}
+		let limit = if eligible.Len() < self.config.topK {
+			eligible.Len()
+		} else {
+			self.config.topK
+		}
+		let out = List[I64].WithCapacity(limit)
+		i = 0
+		for i < limit {
+			out.Push(eligible[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns the current ordered Top-K active speakers at `nowMs` (loudest first).
+	pub fun TopSpeakers(self, nowMs: I64) -> List[ActiveSpeakerEntry] {
+		let picked = self.SelectTopIndices(nowMs)
+		let out = List[ActiveSpeakerEntry].WithCapacity(picked.Len())
+		var i: I64 = 0
+		for i < picked.Len() {
+			let s = self.slots[picked[i]]
+			let dbov = (s.smoothedQ4 / 16) as U8
+			out.Push(ActiveSpeakerEntry{
+				participantId: s.participantId
+				ssrc: s.ssrc
+				smoothedLevelDbov: dbov
+				voiceActivity: s.voiceActivity
+				lastActiveMs: s.lastActiveMs
+			})
+			i += 1
+		}
+		out
+	}
+
+	/// Returns the single loudest active speaker at `nowMs`, or `.None` if the room is silent.
+	pub fun DominantSpeaker(self, nowMs: I64) -> ?ActiveSpeakerEntry {
+		let top = self.TopSpeakers(nowMs)
+		if top.Len() == 0 {
+			return .None
+		}
+		.Some(top[0])
+	}
+
+	/// Removes a participant from tracking.
+	pub fun RemoveParticipant(var self, participantId: String) -> Bool {
+		let idx = self.FindSlot(participantId)
+		if idx < 0 {
+			return false
+		}
+		let last = self.slots.Len() - 1
+		if idx != last {
+			self.slots[idx] = self.slots[last]
+		}
+		_ = self.slots.Pop()
+		true
+	}
+
+	/// Removes participants that have been completely silent beyond `staleAfterMs`.
+	pub fun PruneStale(var self, nowMs: I64, staleAfterMs: I64) -> I64 {
+		var removed: I64 = 0
+		var i: I64 = 0
+		for i < self.slots.Len() {
+			if nowMs - self.slots[i].lastPacketMs > staleAfterMs {
+				let last = self.slots.Len() - 1
+				if i != last {
+					self.slots[i] = self.slots[last]
+				}
+				_ = self.slots.Pop()
+				removed += 1
+			} else {
+				i += 1
+			}
+		}
+		removed
+	}
+}

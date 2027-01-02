@@ -1,0 +1,237 @@
+//! RFC 8285 one-byte/two-byte RTP header extension parsing/encoding, RFC 8852 `rid`
+//! extension decoding, and H.264/VP8 RTP keyframe detection helpers.
+
+/// RFC 8285 one-byte RTP header extension profile ID (`0xBEDE`).
+pub const RTP_EXT_PROFILE_ONE_BYTE: U16 = 0xBEDEu16
+/// RFC 8285 two-byte RTP header extension profile ID (`0x1000`).
+pub const RTP_EXT_PROFILE_TWO_BYTE: U16 = 0x1000u16
+/// RFC 8852 RTP Stream Identifier (`rid`) header extension URI.
+pub const RTP_EXT_URI_RID: String = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id"
+
+/// Byte span of a single parsed RFC 8285 RTP header extension payload inside an RTP buffer.
+pub struct RtpHeaderExtSpan {
+	pub id: U8
+	pub offset: I64
+	pub length: I64
+}
+
+/// Video codec hint for automatic keyframe detection on RTP payloads.
+pub enum VideoCodecHint {
+	Generic
+	H264
+	Vp8
+}
+
+/// Locates RFC 8285 one-byte (`0xBEDE`) or two-byte (`0x1000`) RTP header extension `targetId`.
+pub fun FindRtpHeaderExt(rtp: Slice[U8], targetId: U8) -> ?RtpHeaderExtSpan ! WebRtcError {
+	if rtp.Len() < 12 {
+		return .Err(NewWebRtcError(.TruncatedPacket, "rtp-ext: truncated RTP header"))
+	}
+	if ((rtp[0] >> 6u8) & 0x03u8) != 2u8 {
+		return .Err(NewWebRtcError(.InvalidVersion, "rtp-ext: RTP version != 2"))
+	}
+	let hasExt = ((rtp[0] >> 4u8) & 1u8) != 0u8
+	if !hasExt {
+		return .Ok(.None)
+	}
+	let cc = (rtp[0] & 0x0Fu8) as I64
+	let extHdrOff = 12 + cc * 4
+	if !HasBytes(rtp.Len(), extHdrOff, 4) {
+		return .Err(NewWebRtcError(.TruncatedPacket, "rtp-ext: truncated extension header"))
+	}
+	let profile = ReadU16Be(rtp, extHdrOff)
+	let extWords = ReadU16Be(rtp, extHdrOff + 2) as I64
+	let extBytes = extWords * 4
+	let bodyStart = extHdrOff + 4
+	if !HasBytes(rtp.Len(), bodyStart, extBytes) {
+		return .Err(NewWebRtcError(.TruncatedPacket, "rtp-ext: extension length exceeds packet"))
+	}
+	let bodyEnd = bodyStart + extBytes
+	var pos = bodyStart
+	if profile == RTP_EXT_PROFILE_ONE_BYTE {
+		for pos < bodyEnd {
+			let hdr = rtp[pos]
+			if hdr == 0u8 {
+				pos += 1
+				continue
+			}
+			let id = (hdr >> 4u8) & 0x0Fu8
+			if id == 15u8 {
+				break
+			}
+			let len = (hdr & 0x0Fu8) as I64 + 1
+			pos += 1
+			if pos + len > bodyEnd {
+				return .Err(NewWebRtcError(.TruncatedPacket, "rtp-ext: one-byte item overflows extension"))
+			}
+			if id == targetId {
+				return .Ok(.Some(RtpHeaderExtSpan{ id: id; offset: pos; length: len }))
+			}
+			pos += len
+		}
+		return .Ok(.None)
+	}
+	if profile == RTP_EXT_PROFILE_TWO_BYTE {
+		for pos < bodyEnd {
+			let id = rtp[pos]
+			if id == 0u8 {
+				pos += 1
+				continue
+			}
+			if pos + 2 > bodyEnd {
+				return .Err(NewWebRtcError(.TruncatedPacket, "rtp-ext: truncated two-byte item header"))
+			}
+			let len = rtp[pos + 1] as I64
+			pos += 2
+			if pos + len > bodyEnd {
+				return .Err(NewWebRtcError(.TruncatedPacket, "rtp-ext: two-byte item overflows extension"))
+			}
+			if id == targetId {
+				return .Ok(.Some(RtpHeaderExtSpan{ id: id; offset: pos; length: len }))
+			}
+			pos += len
+		}
+		return .Ok(.None)
+	}
+	.Ok(.None)
+}
+
+/// Builds an RFC 3550 RTP packet containing a single RFC 8285 one-byte (`0xBEDE`) extension.
+pub fun BuildRtpWithOneByteExt(pkt: RtpPacket, extId: U8, extData: Slice[U8]) -> List[U8] ! WebRtcError {
+	if extId < 1u8 || extId > 14u8 {
+		return .Err(NewWebRtcError(.InvalidInput, "rtp-ext: one-byte extension id must be 1..=14"))
+	}
+	if extData.Len() < 1 || extData.Len() > 16 {
+		return .Err(NewWebRtcError(.InvalidInput, "rtp-ext: one-byte extension length must be 1..=16"))
+	}
+	let rawExtLen = 1 + extData.Len()
+	let padLen = (4 - rawExtLen % 4) % 4
+	let extWords = ((rawExtLen + padLen) / 4) as U16
+	let out = List[U8].WithCapacity(16 + rawExtLen + padLen + pkt.payload.Len())
+	out.Push(0x90u8)
+	let b1 = (if pkt.marker { 0x80u8 } else { 0u8 }) | (pkt.payloadType & 0x7Fu8)
+	out.Push(b1)
+	PushU16Be(out, pkt.seq)
+	PushU32Be(out, pkt.timestamp)
+	PushU32Be(out, pkt.ssrc)
+	PushU16Be(out, RTP_EXT_PROFILE_ONE_BYTE)
+	PushU16Be(out, extWords)
+	out.Push(((extId & 0x0Fu8) << 4u8) | (((extData.Len() - 1) as U8) & 0x0Fu8))
+	out.AppendSlice(extData)
+	var p: I64 = 0
+	for p < padLen {
+		out.Push(0u8)
+		p += 1
+	}
+	out.AppendSlice(pkt.payload.AsSlice())
+	.Ok(out)
+}
+
+/// Parses an RFC 8852 `rid` header extension (`"q"`, `"h"`, `"f"`, etc.) from an RTP packet.
+pub fun ParseRtpRidExtension(rtp: Slice[U8], ridExtId: U8) -> ?String ! WebRtcError {
+	let spanOpt = try FindRtpHeaderExt(rtp, ridExtId)
+	match spanOpt {
+		.None => .Ok(.None)
+		.Some(sp) => {
+			if sp.length == 0 || sp.length > 16 {
+				return .Err(NewWebRtcError(.InvalidInput, "simulcast: invalid rid length"))
+			}
+			var i: I64 = 0
+			for i < sp.length {
+				let c = rtp[sp.offset + i]
+				let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') ||
+					(c >= b'0' && c <= b'9') || c == b'-' || c == b'_'
+				if !ok {
+					return .Err(NewWebRtcError(.InvalidInput, "simulcast: non-alphanumeric rid byte"))
+				}
+				i += 1
+			}
+			.Ok(.Some(String.FromBytes(rtp[sp.offset..sp.offset + sp.length])))
+		}
+	}
+}
+
+/// Detects whether an H.264 RTP payload (RFC 6184) carries an IDR/SPS keyframe start.
+pub fun IsH264KeyframePayload(payload: Slice[U8]) -> Bool {
+	if payload.Len() == 0 {
+		return false
+	}
+	let nalType = payload[0] & 0x1Fu8
+	if nalType == 5u8 || nalType == 7u8 {
+		return true
+	}
+	if nalType == 24u8 {
+		// STAP-A: inspect aggregated NAL headers
+		var off: I64 = 1
+		for off + 2 <= payload.Len() {
+			let naluLen = ReadU16Be(payload, off) as I64
+			off += 2
+			if naluLen <= 0 || off + naluLen > payload.Len() {
+				return false
+			}
+			let innerType = payload[off] & 0x1Fu8
+			if innerType == 5u8 || innerType == 7u8 {
+				return true
+			}
+			off += naluLen
+		}
+		return false
+	}
+	if nalType == 28u8 && payload.Len() >= 2 {
+		// FU-A: S-bit set and original NAL type is IDR (5) or SPS (7)
+		let fuHdr = payload[1]
+		let startBit = (fuHdr & 0x80u8) != 0u8
+		let origType = fuHdr & 0x1Fu8
+		return startBit && (origType == 5u8 || origType == 7u8)
+	}
+	false
+}
+
+/// Detects whether a VP8 RTP payload (RFC 7741) starts a keyframe (`S=1, PID=0, P=0`).
+pub fun IsVp8KeyframePayload(payload: Slice[U8]) -> Bool {
+	if payload.Len() < 2 {
+		return false
+	}
+	let b0 = payload[0]
+	let extBit = (b0 & 0x80u8) != 0u8
+	let startBit = (b0 & 0x10u8) != 0u8
+	let pid = b0 & 0x07u8
+	if !startBit || pid != 0u8 {
+		return false
+	}
+	var off: I64 = 1
+	if extBit {
+		if off >= payload.Len() {
+			return false
+		}
+		let ext = payload[off]
+		off += 1
+		if (ext & 0x80u8) != 0u8 {
+			if off >= payload.Len() {
+				return false
+			}
+			let is15Bit = (payload[off] & 0x80u8) != 0u8
+			off += if is15Bit { 2 } else { 1 }
+		}
+		if (ext & 0x40u8) != 0u8 {
+			off += 1
+		}
+		if (ext & 0x20u8) != 0u8 || (ext & 0x10u8) != 0u8 {
+			off += 1
+		}
+	}
+	if off >= payload.Len() {
+		return false
+	}
+	// VP8 uncompressed chunk bit 0 == 0 indicates keyframe.
+	(payload[off] & 0x01u8) == 0u8
+}
+
+/// Checks whether an RTP payload starts a keyframe according to `codec`.
+pub fun DetectVideoKeyframe(codec: VideoCodecHint, payload: Slice[U8]) -> Bool {
+	match codec {
+		.Generic => false
+		.H264 => IsH264KeyframePayload(payload)
+		.Vp8 => IsVp8KeyframePayload(payload)
+	}
+}

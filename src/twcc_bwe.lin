@@ -1,0 +1,321 @@
+//! AIMD / Google Congestion Control (GCC) bandwidth estimator driven by RFC 8888
+//! and WebRTC TWCC feedback reports, integrated with Simulcast downscale/upscale.
+
+/// Delay-based overuse classification produced by the GCC detector.
+pub enum BandwidthUsage {
+	Normal
+	Overusing
+	Underusing
+}
+
+/// Configuration for the AIMD / GCC bandwidth estimator.
+pub struct GccConfig {
+	pub minBitrateBps: U64
+	pub initialBitrateBps: U64
+	pub maxBitrateBps: U64
+	/// Inter-arrival delay trend threshold in microseconds triggering overuse (e.g., 12500 = 12.5 ms).
+	pub overuseThresholdUs: I64
+	/// Multiplicative decrease numerator/denominator (default 85/100 = 0.85x).
+	pub aimdBetaNum: U64
+	pub aimdBetaDen: U64
+	/// Packet loss percentage at or above which AIMD decreases bitrate (default 10%).
+	pub lossHighPct: I64
+	/// Packet loss percentage strictly below which AIMD increases bitrate (default 2%).
+	pub lossLowPct: I64
+	/// Minimum hold interval in ms before upscaling Simulcast layers.
+	pub upscaleHoldMs: I64
+	/// Minimum hold interval in ms before downscaling Simulcast layers.
+	pub downscaleHoldMs: I64
+}
+
+def GccConfig {
+	/// Returns sensible WebRTC SFU defaults (`150 kbps` .. `5 Mbps`, `0.85x` backoff).
+	pub fun Default() -> GccConfig {
+		GccConfig{
+			minBitrateBps: 150000u64
+			initialBitrateBps: 1200000u64
+			maxBitrateBps: 5000000u64
+			overuseThresholdUs: 12500
+			aimdBetaNum: 85u64
+			aimdBetaDen: 100u64
+			lossHighPct: 10
+			lossLowPct: 2
+			upscaleHoldMs: 2000
+			downscaleHoldMs: 400
+		}
+	}
+}
+
+/// Recorded outbound packet metadata paired with feedback for GCC delay-gradient calculation.
+pub struct SentPacketMeta {
+	pub seq: U16
+	pub sendTimeUs: I64
+	pub sizeBytes: I64
+}
+
+/// Output snapshot produced after feeding a feedback report into `GccBandwidthEstimator`.
+pub struct BweDecision {
+	pub estimatedBitrateBps: U64
+	pub usage: BandwidthUsage
+	pub lossPct: I64
+	pub trendUs: I64
+}
+
+/// AIMD + delay-gradient GCC bandwidth estimator that drives Simulcast layer transitions.
+pub struct GccBandwidthEstimator {
+	pub config: GccConfig
+	pub estimatedBitrateBps: U64
+	pub usage: BandwidthUsage
+	pub smoothedDelayDeltaUs: I64
+	pub lastUpdateMs: I64
+	pub lastLayerChangeMs: I64
+	pub overuseStreak: I64
+	sentSeqs: Array[U16, 256]
+	sentTimesUs: Array[I64, 256]
+	sentValid: Array[Bool, 256]
+}
+
+def GccBandwidthEstimator {
+	/// Creates a new GCC/AIMD bandwidth estimator from `config`.
+	pub fun New(config: GccConfig) -> GccBandwidthEstimator {
+		var init = config.initialBitrateBps
+		if init < config.minBitrateBps {
+			init = config.minBitrateBps
+		}
+		if init > config.maxBitrateBps {
+			init = config.maxBitrateBps
+		}
+		GccBandwidthEstimator{
+			config: config
+			estimatedBitrateBps: init
+			usage: .Normal
+			smoothedDelayDeltaUs: 0
+			lastUpdateMs: 0
+			lastLayerChangeMs: -1000000
+			overuseStreak: 0
+			sentSeqs: Array.Zero()
+			sentTimesUs: Array.Zero()
+			sentValid: Array.Zero()
+		}
+	}
+
+	/// Records an outbound packet's send timestamp (microseconds) for delay-gradient estimation.
+	pub fun RecordSentPacket(var self, seq: U16, sendTimeUs: I64) {
+		let idx = (seq as I64) & 255
+		self.sentSeqs[idx] = seq
+		self.sentTimesUs[idx] = sendTimeUs
+		self.sentValid[idx] = true
+	}
+
+	/// Consumes packet status entries (from either TWCC or RFC 8888 CCFB), updates delay-gradient
+	/// overuse detection + loss-based AIMD rate control, and returns the updated BWE decision.
+	pub fun OnPacketStatuses(var self, statuses: Slice[TwccPacketStatus], nowMs: I64) -> BweDecision {
+		var total: I64 = 0
+		var lost: I64 = 0
+		var hasPrev = false
+		var prevSendUs: I64 = 0
+		var prevRecvUs: I64 = 0
+		var i: I64 = 0
+		for i < statuses.Len() {
+			let st = statuses[i]
+			total += 1
+			if !st.received {
+				lost += 1
+				i += 1
+				continue
+			}
+			let slot = (st.seq as I64) & 255
+			if self.sentValid[slot] && self.sentSeqs[slot] == st.seq {
+				let sendUs = self.sentTimesUs[slot]
+				if hasPrev {
+					let dSend = sendUs - prevSendUs
+					let dRecv = st.recvDeltaUs - prevRecvUs
+					let dDelay = dRecv - dSend
+					// EWMA with alpha = 1/4 for deterministic integer trend smoothing.
+					self.smoothedDelayDeltaUs = (self.smoothedDelayDeltaUs * 3 + dDelay) / 4
+				}
+				prevSendUs = sendUs
+				prevRecvUs = st.recvDeltaUs
+				hasPrev = true
+			}
+			i += 1
+		}
+
+		let lossPct: I64 = if total > 0 { lost * 100 / total } else { 0 }
+		if self.smoothedDelayDeltaUs > self.config.overuseThresholdUs {
+			self.overuseStreak += 1
+			self.usage = .Overusing
+		} else if self.smoothedDelayDeltaUs < -self.config.overuseThresholdUs {
+			self.overuseStreak = 0
+			self.usage = .Underusing
+		} else {
+			self.overuseStreak = 0
+			self.usage = .Normal
+		}
+
+		let isOverusing = match self.usage {
+			.Overusing => true
+			_ => false
+		}
+		let isUnderusing = match self.usage {
+			.Underusing => true
+			_ => false
+		}
+
+		if isOverusing || lossPct >= self.config.lossHighPct {
+			// Multiplicative decrease (AIMD beta, default 0.85x)
+			let den = if self.config.aimdBetaDen == 0u64 {
+				100u64
+			} else {
+				self.config.aimdBetaDen
+			}
+			var next = self.estimatedBitrateBps * self.config.aimdBetaNum / den
+			if next < self.config.minBitrateBps {
+				next = self.config.minBitrateBps
+			}
+			self.estimatedBitrateBps = next
+		} else if !isUnderusing && lossPct < self.config.lossLowPct {
+			// Additive + gentle multiplicative ramp-up (max(+50kbps, +8%))
+			let pctStep = self.estimatedBitrateBps / 12u64
+			let step = if pctStep > 50000u64 {
+				pctStep
+			} else {
+				50000u64
+			}
+			var next = self.estimatedBitrateBps + step
+			if next > self.config.maxBitrateBps {
+				next = self.config.maxBitrateBps
+			}
+			self.estimatedBitrateBps = next
+		}
+		self.lastUpdateMs = nowMs
+
+		BweDecision{
+			estimatedBitrateBps: self.estimatedBitrateBps
+			usage: self.usage
+			lossPct: lossPct
+			trendUs: self.smoothedDelayDeltaUs
+		}
+	}
+
+	/// Feeds a decoded WebRTC TWCC feedback packet into the estimator.
+	pub fun OnTwccFeedback(var self, fb: TwccFeedback, nowMs: I64) -> BweDecision {
+		self.OnPacketStatuses(fb.packets.AsSlice(), nowMs)
+	}
+
+	/// Feeds a decoded RFC 8888 feedback packet (combining all SSRC blocks) into the estimator.
+	pub fun OnRfc8888Feedback(var self, fb: Rfc8888Feedback, nowMs: I64) -> BweDecision {
+		var last = BweDecision{
+			estimatedBitrateBps: self.estimatedBitrateBps
+			usage: self.usage
+			lossPct: 0
+			trendUs: self.smoothedDelayDeltaUs
+		}
+		var i: I64 = 0
+		for i < fb.blocks.Len() {
+			last = self.OnPacketStatuses(fb.blocks[i].reports.AsSlice(), nowMs)
+			i += 1
+		}
+		last
+	}
+
+	/// Evaluates whether `subscriberId` should switch Simulcast layers given current BWE and hold
+	/// timers, returning `.Some(targetRid)` when a transition should be requested.
+	pub fun RecommendSimulcastSwitch(
+		var self,
+		selector: SimulcastSelector,
+		subscriberId: String,
+		nowMs: I64,
+	) -> ?String {
+		let targetOpt = selector.SelectLayerForBitrate(self.estimatedBitrateBps)
+		let targetRid = match targetOpt {
+			.Some(r) => r
+			.None => return .None
+		}
+		var curRid = ""
+		var i: I64 = 0
+		for i < selector.subscribers.Len() {
+			if selector.subscribers[i].subscriberId == subscriberId {
+				curRid = selector.subscribers[i].activeRid
+				break
+			}
+			i += 1
+		}
+		if curRid.Len() == 0 || curRid == targetRid {
+			return .None
+		}
+		var curBps: U64 = 0u64
+		var tgtBps: U64 = 0u64
+		i = 0
+		for i < selector.layers.Len() {
+			if selector.layers[i].rid == curRid {
+				curBps = selector.layers[i].minBitrateBps
+			}
+			if selector.layers[i].rid == targetRid {
+				tgtBps = selector.layers[i].minBitrateBps
+			}
+			i += 1
+		}
+		let isUpscale = tgtBps > curBps
+		let hold = if isUpscale {
+			self.config.upscaleHoldMs
+		} else {
+			self.config.downscaleHoldMs
+		}
+		if nowMs - self.lastLayerChangeMs < hold {
+			return .None
+		}
+		self.lastLayerChangeMs = nowMs
+		.Some(targetRid)
+	}
+
+	/// Applies the current BWE estimate directly to a boxed `^SimulcastSelector`, returning
+	/// an RFC 4585 PLI packet when a Simulcast downscale/upscale switch is triggered.
+	pub fun DriveSimulcast(
+		var self,
+		selector: ^SimulcastSelector,
+		subscriberId: String,
+		nowMs: I64,
+	) -> ?List[U8] ! WebRtcError {
+		let targetOpt = selector.SelectLayerForBitrate(self.estimatedBitrateBps)
+		let targetRid = match targetOpt {
+			.Some(r) => r
+			.None => return .Ok(.None)
+		}
+		var curRid = ""
+		var i: I64 = 0
+		for i < selector.subscribers.Len() {
+			if selector.subscribers[i].subscriberId == subscriberId {
+				curRid = selector.subscribers[i].activeRid
+				break
+			}
+			i += 1
+		}
+		if curRid.Len() == 0 || curRid == targetRid {
+			return .Ok(.None)
+		}
+		var curBps: U64 = 0u64
+		var tgtBps: U64 = 0u64
+		i = 0
+		for i < selector.layers.Len() {
+			if selector.layers[i].rid == curRid {
+				curBps = selector.layers[i].minBitrateBps
+			}
+			if selector.layers[i].rid == targetRid {
+				tgtBps = selector.layers[i].minBitrateBps
+			}
+			i += 1
+		}
+		let isUpscale = tgtBps > curBps
+		let hold = if isUpscale {
+			self.config.upscaleHoldMs
+		} else {
+			self.config.downscaleHoldMs
+		}
+		if nowMs - self.lastLayerChangeMs < hold {
+			return .Ok(.None)
+		}
+		self.lastLayerChangeMs = nowMs
+		selector.RequestLayerSwitch(subscriberId, targetRid, nowMs)
+	}
+}

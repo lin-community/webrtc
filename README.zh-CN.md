@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin WebRTC **WHIP / WHEP 与 SFU** 核心协议库（`v0.1.1`，`Lin >= 0.22.0-rc.1`）——100% 安全 Lin（`0 unsafe`、`0 FFI`），可零警告交叉编译至全部 5 个目标（`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`、`js-none`）。
+纯 Lin WebRTC **WHIP / WHEP 与 SFU** 核心协议库（`v0.2.0`，`Lin >= 0.22.0`）——100% 安全 Lin（`0 unsafe`、`0 FFI`），可零警告交叉编译至全部 5 个目标（`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`、`js-none`）。
 
 ## 核心特性
 
@@ -25,6 +25,16 @@
   - 支持 Generic NACK（PT=205 FMT=1）、PLI（PT=206 FMT=1）、FIR（PT=206 FMT=4）及有界 RTP 重传环形缓冲区。
   - 基于 `lin-community/erasure` 的 Reed-Solomon 媒体包组纠删码（RS-FEC）。
   - 1 对 N SFU 转发器，为每个订阅端维护独立 SSRC、序列空间与 SRTP 上下文。
+- **SFU Simulcast 多层选路（`q`/`h`/`f` = `180p`/`360p`/`720p`/`1080p`）**：
+  - 支持 RFC 8285 单字节/双字节 RTP 扩展头解析（`FindRtpHeaderExt`、`BuildRtpWithOneByteExt`）与 RFC 8852 `rid` 提取（`ParseRtpRidExtension`）。
+  - 内置 H.264（IDR/SPS/STAP-A/FU-A）与 VP8 关键帧检测，提供关键帧对齐切层、连续序列号/时间戳重写、掉层自动回退及节流 RFC 4585 PLI 自动下发（`SimulcastSelector`）。
+- **RFC 8888 CCFB & WebRTC TWCC 与 AIMD/GCC 带宽估计**：
+  - 完整编解码 RFC 8888 拥塞控制反馈（`PT=205, FMT=11`：`EncodeRfc8888Feedback`/`DecodeRfc8888Feedback`）与 WebRTC TWCC（`PT=205, FMT=15`：`EncodeTwccFeedback`/`DecodeTwccFeedback`）。
+  - 延迟梯度过载检测 + 丢包率 AIMD/GCC 估算器（`GccBandwidthEstimator`），带防抖保持窗驱动 `SimulcastSelector` 自动降档与升档。
+- **RFC 6464 音量扩展与活跃发言人 Top-K 追踪**：
+  - 支持 `urn:ietf:params:rtp-hdrext:ssrc-audio-level` 编解码（`ParseRtpAudioLevel`、`BuildRtpWithAudioLevel`）及带 EWMA 平滑、dB 迟滞防闪烁、持续挑战窗与挂起衰减的 `ActiveSpeakerTracker`。
+- **DataChannel SFU 房间中继（RFC 8831 / RFC 8832 DCEP）**：
+  - 支持 `DATA_CHANNEL_OPEN`/`DATA_CHANNEL_ACK` 编解码及有界房间中继（`DataChannelRelay`），覆盖可靠聊天（`ReliableOrdered`）、限次重传白板（`PartialRetransmit*`）与限时过期实时字幕（`PartialLifetime*`），背压下优先保护可靠信道。
 - **Sans-IO WHIP / WHEP 会话管理器（`WhipWhepServer`）**：
   - 支持 `POST /whip`、`DELETE /whip/<id>`、`POST /whep`、`PATCH /whep/<id>`（Trickle ICE + `ETag`/`If-Match`）与 `DELETE /whep/<id>`。
   - 恒定时间 Bearer Token 校验以及 RFC 7983 UDP 报文解复用（STUN / DTLS / SRTP / SRTCP）。
@@ -35,7 +45,7 @@
 
 ```toml
 [dependencies]
-webrtc = { pkg = "lin-community/webrtc", version = "^0.1.1" }
+webrtc = { pkg = "lin-community/webrtc", version = "^0.2.0" }
 ```
 
 ## 快速上手
@@ -61,21 +71,25 @@ let resp = server.HandleHttp(req)
 
 ## 基准测试
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench --opt speed --samples 5 --time 200ms .`）上实测：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`）上实测：
 
-| 基准项 | 0.1.0 | 0.1.1 | 提速 | 吞吐 / 内存 |
-| --- | ---: | ---: | ---: | --- |
-| `BenchSrtpGcmSealUnseal` | `1.4 us` | **`1.4 us`** | `1.01x` | `852.7 MB/s`，`0 B / 0 allocs` |
-| `BenchSrtpCmHmacSealUnseal` | `202.9 us` | **`32.9 us`** | **`6.17x`** | `35.1 MB/s`，`0 B / 0 allocs` |
-| `BenchStunBindingIntegrity` | `5.5 us` | **`3.8 us`** | **`1.45x`** | `24.9 MB/s`，`30 B / 1 alloc` |
-| `BenchSdpOfferAnswer` | `33.9 us` | **`16.2 us`** | **`2.09x`** | `60.8 MB/s`，`9.2 KB / 70 allocs` |
-| `BenchRsFecRecover` | `377.6 us` | **`284.1 us`** | **`1.33x`** | `55.6 MB/s`，`48.0 KB / 84 allocs` |
+| 基准项 | 0.2.0 中位数 | 吞吐 / 内存 |
+| --- | ---: | ---: |
+| `BenchSimulcastRoutePacket` | **`42.4 ns`** | `26.33 GB/s`，`0 B / 0 allocs` |
+| `BenchAudioLevelParseAndTrack` | **`961.3 ns`** | `36.7 MB/s`，`258 B / 6 allocs` |
+| `BenchTwccDecodeAndEstimate` | **`1.2 us`** | `35.3 MB/s`，`496 B / 4 allocs` |
+| `BenchDataChannelRelayFanout` | **`1.8 us`** | `74.7 MB/s`，`879 B / 10 allocs` |
+| `BenchSrtpGcmSealUnseal` | **`1.4 us`** | `797.6 MB/s`，`0 B / 0 allocs` |
+| `BenchStunBindingIntegrity` | **`3.4 us`** | `28.1 MB/s`，`38 B / 1 alloc` |
+| `BenchSdpOfferAnswer` | **`15.6 us`** | `62.9 MB/s`，`6.2 KB / 57 allocs` |
+| `BenchSrtpCmHmacSealUnseal` | **`31.8 us`** | `36.4 MB/s`，`0 B / 0 allocs` |
+| `BenchRsFecRecover` | **`291.4 us`** | `54.2 MB/s`，`47.3 KB / 83 allocs` |
 
 ## 跨目标支持与状态说明
 
-- 已通过 `native --include-tests`、`x86_64-linux`、`wasm32-wasi` 零警告检查。
+- 已通过 `native --include-tests`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi` 与 `js-none` 零警告检查。
 - 依赖：`lin-community/erasure`（`>=0.1.0`）。
-- **状态与限制**：单元测试、协议向量、RS-FEC 与原生 UDP 回环测试全部通过（`9/9`）。与外部真实浏览器（Chrome / Firefox / Safari）的互通测试尚待开展。
+- **状态与限制**：单元测试、协议向量、RS-FEC、SFU Simulcast/TWCC/活跃发言人/DataChannel 与原生 UDP 回环测试全部通过（`16/16`，覆盖默认、`--opt speed` 与 `--race`）。与外部真实浏览器（Chrome / Firefox / Safari）的互通测试尚待开展。
 
 ## 验证
 

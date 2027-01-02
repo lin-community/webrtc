@@ -1,0 +1,481 @@
+//! WebRTC SFU Simulcast (`rid` `q`/`h`/`f` = `180p`/`360p`/`720p`/`1080p`) layer
+//! selection, keyframe-aligned switching, and automatic throttled RFC 4585 PLI emission.
+
+/// Standard Simulcast quality tier mapped to `rid` (`q` / `h` / `f`) and resolution ladder.
+pub enum SimulcastTier {
+	P180
+	P360
+	P720
+	P1080
+}
+
+def SimulcastTier {
+	/// Returns the canonical Simulcast `rid` label (`"q"`, `"h"`, or `"f"`).
+	pub fun DefaultRid(self) -> String {
+		match self {
+			.P180 => "q"
+			.P360 => "q"
+			.P720 => "h"
+			.P1080 => "f"
+		}
+	}
+
+	/// Returns the vertical resolution in pixels for this tier.
+	pub fun HeightPx(self) -> U16 {
+		match self {
+			.P180 => 180u16
+			.P360 => 360u16
+			.P720 => 720u16
+			.P1080 => 1080u16
+		}
+	}
+
+	/// Returns a conservative default target bitrate in bps for this tier.
+	pub fun DefaultTargetBitrateBps(self) -> U64 {
+		match self {
+			.P180 => 150000u64
+			.P360 => 400000u64
+			.P720 => 1200000u64
+			.P1080 => 2500000u64
+		}
+	}
+}
+
+/// Configuration and runtime liveness of a single published Simulcast spatial layer.
+pub struct SimulcastLayerSpec {
+	pub rid: String
+	pub tier: SimulcastTier
+	pub ssrc: U32
+	pub minBitrateBps: U64
+	pub targetBitrateBps: U64
+	pub active: Bool
+	pub lastPacketMs: I64
+	pub lastKeyframeMs: I64
+}
+
+/// Outcome of routing one inbound RTP packet through a Simulcast subscriber state.
+pub struct SimulcastForwardResult {
+	pub forward: Bool
+	pub switched: Bool
+	pub activeRid: String
+	pub outSeq: U16
+	pub outTimestamp: U32
+	pub outSsrc: U32
+	pub pliPacket: ?List[U8]
+}
+
+/// Per-subscriber Simulcast layer selector with keyframe-aligned switching and PLI throttling.
+pub struct SimulcastSubscriber {
+	pub subscriberId: String
+	pub outSsrc: U32
+	pub activeRid: String
+	pub desiredRid: String
+	pub pendingRid: ?String
+	pub awaitingKeyframe: Bool
+	pub nextSeq: U16
+	pub tsOffset: U32
+	pub tsInitialized: Bool
+	pub lastOutTs: U32
+	pub lastPliSentMs: I64
+	pub pliCount: I64
+	pub switchCount: I64
+}
+
+/// SFU Simulcast controller managing `q`/`h`/`f` publisher layers and subscriber switches.
+pub struct SimulcastSelector {
+	pub senderSsrc: U32
+	pub pliMinIntervalMs: I64
+	pub layers: List[SimulcastLayerSpec]
+	pub subscribers: List[SimulcastSubscriber]
+}
+
+def SimulcastSelector {
+	/// Creates a Simulcast selector with `senderSsrc` used when emitting RFC 4585 PLI packets.
+	pub fun New(senderSsrc: U32, pliMinIntervalMs: I64) -> SimulcastSelector {
+		let minInt = if pliMinIntervalMs < 50 {
+			50
+		} else {
+			pliMinIntervalMs
+		}
+		SimulcastSelector{
+			senderSsrc: senderSsrc
+			pliMinIntervalMs: minInt
+			layers: []
+			subscribers: []
+		}
+	}
+
+	/// Creates a standard 3-layer (`q`=360p, `h`=720p, `f`=1080p) Simulcast selector.
+	pub fun Default360_720_1080(senderSsrc: U32, qSsrc: U32, hSsrc: U32, fSsrc: U32) -> SimulcastSelector {
+		var sel = SimulcastSelector.New(senderSsrc, 500)
+		_ = sel.RegisterLayer(SimulcastLayerSpec{
+			rid: "q"
+			tier: .P360
+			ssrc: qSsrc
+			minBitrateBps: 150000u64
+			targetBitrateBps: 400000u64
+			active: true
+			lastPacketMs: 0
+			lastKeyframeMs: 0
+		})
+		_ = sel.RegisterLayer(SimulcastLayerSpec{
+			rid: "h"
+			tier: .P720
+			ssrc: hSsrc
+			minBitrateBps: 700000u64
+			targetBitrateBps: 1200000u64
+			active: true
+			lastPacketMs: 0
+			lastKeyframeMs: 0
+		})
+		_ = sel.RegisterLayer(SimulcastLayerSpec{
+			rid: "f"
+			tier: .P1080
+			ssrc: fSsrc
+			minBitrateBps: 1800000u64
+			targetBitrateBps: 2500000u64
+			active: true
+			lastPacketMs: 0
+			lastKeyframeMs: 0
+		})
+		sel
+	}
+
+	/// Creates a low-bandwidth 3-layer (`q`=180p, `h`=360p, `f`=720p) Simulcast selector.
+	pub fun Default180_360_720(senderSsrc: U32, qSsrc: U32, hSsrc: U32, fSsrc: U32) -> SimulcastSelector {
+		var sel = SimulcastSelector.New(senderSsrc, 500)
+		_ = sel.RegisterLayer(SimulcastLayerSpec{
+			rid: "q"
+			tier: .P180
+			ssrc: qSsrc
+			minBitrateBps: 80000u64
+			targetBitrateBps: 150000u64
+			active: true
+			lastPacketMs: 0
+			lastKeyframeMs: 0
+		})
+		_ = sel.RegisterLayer(SimulcastLayerSpec{
+			rid: "h"
+			tier: .P360
+			ssrc: hSsrc
+			minBitrateBps: 250000u64
+			targetBitrateBps: 450000u64
+			active: true
+			lastPacketMs: 0
+			lastKeyframeMs: 0
+		})
+		_ = sel.RegisterLayer(SimulcastLayerSpec{
+			rid: "f"
+			tier: .P720
+			ssrc: fSsrc
+			minBitrateBps: 800000u64
+			targetBitrateBps: 1200000u64
+			active: true
+			lastPacketMs: 0
+			lastKeyframeMs: 0
+		})
+		sel
+	}
+
+	fun FindLayerByRid(self, rid: String) -> I64 {
+		var i: I64 = 0
+		for i < self.layers.Len() {
+			if self.layers[i].rid == rid {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun FindLayerBySsrc(self, ssrc: U32) -> I64 {
+		var i: I64 = 0
+		for i < self.layers.Len() {
+			if self.layers[i].ssrc == ssrc {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun FindSubscriber(self, subscriberId: String) -> I64 {
+		var i: I64 = 0
+		for i < self.subscribers.Len() {
+			if self.subscribers[i].subscriberId == subscriberId {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	/// Registers a Simulcast layer (`rid` and `ssrc` must be unique; layers kept ascending by `minBitrateBps`).
+	pub fun RegisterLayer(var self, spec: SimulcastLayerSpec) -> Unit ! WebRtcError {
+		if spec.rid.Len() == 0 {
+			return .Err(NewWebRtcError(.InvalidInput, "simulcast: empty rid"))
+		}
+		if self.FindLayerByRid(spec.rid) >= 0 || self.FindLayerBySsrc(spec.ssrc) >= 0 {
+			return .Err(NewWebRtcError(.InvalidState, "simulcast: duplicate rid or ssrc"))
+		}
+		self.layers.Push(spec)
+		// Keep layers sorted ascending by minBitrateBps for deterministic selection.
+		var i = self.layers.Len() - 1
+		for i > 0 {
+			if self.layers[i].minBitrateBps < self.layers[i - 1].minBitrateBps {
+				let tmp = self.layers[i - 1]
+				self.layers[i - 1] = self.layers[i]
+				self.layers[i] = tmp
+				i -= 1
+			} else {
+				break
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Adds a subscriber starting on `initialRid` (or lowest active layer if empty).
+	pub fun AddSubscriber(var self, subscriberId: String, outSsrc: U32, initialRid: String) -> Unit ! WebRtcError {
+		if self.FindSubscriber(subscriberId) >= 0 {
+			return .Err(NewWebRtcError(.InvalidState, "simulcast: subscriber already exists"))
+		}
+		let startRid = if initialRid.Len() > 0 {
+			if self.FindLayerByRid(initialRid) < 0 {
+				return .Err(NewWebRtcError(.NotFound, "simulcast: unknown initial rid"))
+			}
+			initialRid
+		} else if self.layers.Len() > 0 {
+			self.layers[0].rid
+		} else {
+			return .Err(NewWebRtcError(.InvalidState, "simulcast: no layers registered"))
+		}
+		self.subscribers.Push(SimulcastSubscriber{
+			subscriberId: subscriberId
+			outSsrc: outSsrc
+			activeRid: startRid
+			desiredRid: startRid
+			pendingRid: .None
+			awaitingKeyframe: false
+			nextSeq: 1u16
+			tsOffset: 0u32
+			tsInitialized: false
+			lastOutTs: 0u32
+			lastPliSentMs: -1000000
+			pliCount: 0
+			switchCount: 0
+		})
+		.Ok(.())
+	}
+
+	/// Picks the highest active Simulcast layer whose `minBitrateBps <= availableBps`,
+	/// falling back to the lowest active layer when bandwidth is severely constrained.
+	pub fun SelectLayerForBitrate(self, availableBps: U64) -> ?String {
+		var bestIdx: I64 = -1
+		var lowestActive: I64 = -1
+		var i: I64 = 0
+		for i < self.layers.Len() {
+			if self.layers[i].active {
+				if lowestActive < 0 {
+					lowestActive = i
+				}
+				if self.layers[i].minBitrateBps <= availableBps {
+					bestIdx = i
+				}
+			}
+			i += 1
+		}
+		if bestIdx >= 0 {
+			return .Some(self.layers[bestIdx].rid)
+		}
+		if lowestActive >= 0 {
+			return .Some(self.layers[lowestActive].rid)
+		}
+		.None
+	}
+
+	fun MaybeEmitPli(var self, subIdx: I64, targetRid: String, nowMs: I64) -> ?List[U8] {
+		let lIdx = self.FindLayerByRid(targetRid)
+		if lIdx < 0 {
+			return .None
+		}
+		if nowMs - self.subscribers[subIdx].lastPliSentMs < self.pliMinIntervalMs {
+			return .None
+		}
+		self.subscribers[subIdx].lastPliSentMs = nowMs
+		self.subscribers[subIdx].pliCount += 1
+		let pli = EncodeRtcpPli(RtcpPli{ senderSsrc: self.senderSsrc; mediaSsrc: self.layers[lIdx].ssrc })
+		.Some(pli)
+	}
+
+	/// Requests a keyframe-aligned layer switch for `subscriberId` to `targetRid`,
+	/// returning an encoded RFC 4585 RTCP PLI packet when emitted (respecting cooldown).
+	pub fun RequestLayerSwitch(
+		var self,
+		subscriberId: String,
+		targetRid: String,
+		nowMs: I64,
+	) -> ?List[U8] ! WebRtcError {
+		let sIdx = self.FindSubscriber(subscriberId)
+		if sIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "simulcast: subscriber not found"))
+		}
+		let lIdx = self.FindLayerByRid(targetRid)
+		if lIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "simulcast: target rid not found"))
+		}
+		self.subscribers[sIdx].desiredRid = targetRid
+		if self.subscribers[sIdx].activeRid == targetRid {
+			self.subscribers[sIdx].pendingRid = .None
+			self.subscribers[sIdx].awaitingKeyframe = false
+			return .Ok(.None)
+		}
+		self.subscribers[sIdx].pendingRid = .Some(targetRid)
+		self.subscribers[sIdx].awaitingKeyframe = true
+		.Ok(self.MaybeEmitPli(sIdx, targetRid, nowMs))
+	}
+
+	/// Updates layer health and triggers automatic fallback for subscribers on inactive layers.
+	pub fun SetLayerActive(var self, rid: String, active: Bool, nowMs: I64) -> List[List[U8]] {
+		let lIdx = self.FindLayerByRid(rid)
+		let plis: List[List[U8]] = []
+		if lIdx < 0 {
+			return plis
+		}
+		self.layers[lIdx].active = active
+		if active {
+			return plis
+		}
+		let fallbackOpt = self.SelectLayerForBitrate(self.layers[lIdx].minBitrateBps)
+		match fallbackOpt {
+			.None => plis
+			.Some(fbRid) => {
+				var si: I64 = 0
+				for si < self.subscribers.Len() {
+					if self.subscribers[si].activeRid == rid || self.subscribers[si].desiredRid == rid {
+						self.subscribers[si].desiredRid = fbRid
+						if self.subscribers[si].activeRid != fbRid {
+							self.subscribers[si].pendingRid = .Some(fbRid)
+							self.subscribers[si].awaitingKeyframe = true
+							match self.MaybeEmitPli(si, fbRid, nowMs) {
+								.Some(p) => plis.Push(p)
+								.None => {}
+							}
+						}
+					}
+					si += 1
+				}
+				plis
+			}
+		}
+	}
+
+	/// Routes an inbound layer RTP packet for a specific subscriber with keyframe-aligned switching
+	/// and continuous output sequence/timestamp rewriting.
+	pub fun RoutePacket(
+		var self,
+		subscriberId: String,
+		layerRid: String,
+		inTimestamp: U32,
+		isKeyframe: Bool,
+		nowMs: I64,
+	) -> SimulcastForwardResult ! WebRtcError {
+		let sIdx = self.FindSubscriber(subscriberId)
+		if sIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "simulcast: subscriber not found"))
+		}
+		let lIdx = self.FindLayerByRid(layerRid)
+		if lIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "simulcast: unknown layer rid"))
+		}
+		self.layers[lIdx].active = true
+		self.layers[lIdx].lastPacketMs = nowMs
+		if isKeyframe {
+			self.layers[lIdx].lastKeyframeMs = nowMs
+		}
+
+		var switched = false
+		var pliOut: ?List[U8] = .None
+		if self.subscribers[sIdx].awaitingKeyframe {
+			match self.subscribers[sIdx].pendingRid {
+				.Some(pend) => {
+					if pend == layerRid && isKeyframe {
+						// Atomic keyframe-aligned switch: keep downstream timestamp monotonic.
+						if self.subscribers[sIdx].tsInitialized {
+							self.subscribers[sIdx].tsOffset = self.subscribers[sIdx].lastOutTs + 3000u32 - inTimestamp
+						}
+						self.subscribers[sIdx].activeRid = pend
+						self.subscribers[sIdx].pendingRid = .None
+						self.subscribers[sIdx].awaitingKeyframe = false
+						self.subscribers[sIdx].switchCount += 1
+						switched = true
+					} else if pend == layerRid {
+						pliOut = self.MaybeEmitPli(sIdx, pend, nowMs)
+					}
+				}
+				.None => {
+					self.subscribers[sIdx].awaitingKeyframe = false
+				}
+			}
+		}
+
+		if self.subscribers[sIdx].activeRid != layerRid {
+			return .Ok(SimulcastForwardResult{
+				forward: false
+				switched: false
+				activeRid: self.subscribers[sIdx].activeRid
+				outSeq: self.subscribers[sIdx].nextSeq
+				outTimestamp: self.subscribers[sIdx].lastOutTs
+				outSsrc: self.subscribers[sIdx].outSsrc
+				pliPacket: pliOut
+			})
+		}
+
+		let seq = self.subscribers[sIdx].nextSeq
+		self.subscribers[sIdx].nextSeq = seq + 1u16
+		let outTs = inTimestamp + self.subscribers[sIdx].tsOffset
+		self.subscribers[sIdx].lastOutTs = outTs
+		self.subscribers[sIdx].tsInitialized = true
+
+		.Ok(SimulcastForwardResult{
+			forward: true
+			switched: switched
+			activeRid: self.subscribers[sIdx].activeRid
+			outSeq: seq
+			outTimestamp: outTs
+			outSsrc: self.subscribers[sIdx].outSsrc
+			pliPacket: pliOut
+		})
+	}
+
+	/// Convenience helper parsing an RTP packet's `rid` extension (or matching its SSRC),
+	/// auto-detecting H.264/VP8 keyframes, and routing to `subscriberId`.
+	pub fun RouteRtpBuffer(
+		var self,
+		subscriberId: String,
+		rtp: Slice[U8],
+		ridExtId: U8,
+		codec: VideoCodecHint,
+		nowMs: I64,
+	) -> SimulcastForwardResult ! WebRtcError {
+		let hdrLen = try ComputeRtpHeaderLen(rtp)
+		let ts = ReadU32Be(rtp, 4)
+		let ssrc = ReadU32Be(rtp, 8)
+		let ridOpt = if ridExtId >= 1u8 && ridExtId <= 14u8 {
+			try ParseRtpRidExtension(rtp, ridExtId)
+		} else {
+			.None
+		}
+		let rid = match ridOpt {
+			.Some(r) => r
+			.None => {
+				let lIdx = self.FindLayerBySsrc(ssrc)
+				if lIdx < 0 {
+					return .Err(NewWebRtcError(.NotFound, "simulcast: packet ssrc not mapped to layer"))
+				}
+				self.layers[lIdx].rid
+			}
+		}
+		let isKey = DetectVideoKeyframe(codec, rtp[hdrLen..rtp.Len()])
+		self.RoutePacket(subscriberId, rid, ts, isKey, nowMs)
+	}
+}

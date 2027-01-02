@@ -1,10 +1,10 @@
 [package]
 name = "webrtc"
-version = "0.1.3"
+version = "0.2.0"
 lin = ">=0.22.0"
 entry = "src"
-description = "Pure-Lin WebRTC WHIP/WHEP & SFU core: STUN/ICE-Lite, SDP, DTLS 1.2/1.3, SRTP/SRTCP (AES-GCM & AES-CM-HMAC-SHA1-80), RTCP NACK/PLI/FIR, and RS-FEC."
-description_zh = "纯 Lin WebRTC WHIP/WHEP 与 SFU 核心协议库：STUN/ICE-Lite、SDP 协商、DTLS 1.2/1.3、SRTP/SRTCP（AES-GCM 与 AES-CM-HMAC-SHA1-80）、RTCP NACK/PLI/FIR 及 RS-FEC 抗丢包恢复。"
+description = "Pure-Lin WebRTC WHIP/WHEP & SFU core: STUN/ICE-Lite, SDP, DTLS 1.2/1.3, SRTP/SRTCP, RTCP NACK/PLI/FIR, Simulcast, RFC 8888/TWCC GCC BWE, RFC 6464 Audio Level, DataChannel relay, and RS-FEC."
+description_zh = "纯 Lin WebRTC WHIP/WHEP 与 SFU 核心协议库：STUN/ICE-Lite、SDP、DTLS 1.2/1.3、SRTP/SRTCP、RTCP NACK/PLI/FIR、Simulcast、RFC 8888/TWCC GCC 码率控制、RFC 6464 活跃发言人、DataChannel 中继及 RS-FEC。"
 license = "Apache-2.0"
 
 [dependencies]

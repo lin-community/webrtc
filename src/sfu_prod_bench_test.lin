@@ -1,0 +1,128 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchSimulcastRoutePacket(b: ^testing.Bench) {
+	let sel = box SimulcastSelector.Default360_720_1080(0xAA00u32, 0x1111u32, 0x2222u32, 0x3333u32)
+	_ = sel.AddSubscriber("sub-1", 0x9001u32, "f")
+	let tsState: List[U32] = [90000u32]
+	b.SetBytes(1200)
+	b.Iter { =>
+		let ts = tsState[0]
+		tsState[0] = ts + 3000u32
+		let r = match sel.RoutePacket("sub-1", "f", ts, false, 1000) {
+			.Ok(v) => v
+			.Err(_) => panic "simulcast route failed"
+		}
+		b.Keep(r.outSeq as I64)
+	}
+}
+
+@Bench
+fun BenchTwccDecodeAndEstimate(b: ^testing.Bench) {
+	let pkts = List[TwccPacketStatus].WithCapacity(16)
+	var i: I64 = 0
+	for i < 16 {
+		pkts.Push(TwccPacketStatus{
+			seq: (100 + i) as U16
+			received: true
+			recvDeltaUs: i * 10000
+			ecn: 0u8
+		})
+		i += 1
+	}
+	let wire = match EncodeTwccFeedback(TwccFeedback{
+		senderSsrc: 0x10203040u32
+		mediaSsrc: 0x50607080u32
+		baseSeq: 100u16
+		referenceTime64Ms: 512i32
+		feedbackPktCount: 1u8
+		packets: pkts
+	}) {
+		.Ok(v) => v
+		.Err(_) => panic "twcc encode failed"
+	}
+	let gcc = box GccBandwidthEstimator.New(GccConfig.Default())
+	i = 0
+	for i < 16 {
+		gcc.RecordSentPacket((100 + i) as U16, i * 10000)
+		i += 1
+	}
+	let wireSl = wire.AsSlice()
+	b.SetBytes(wireSl.Len())
+	b.Iter { =>
+		let fb = match DecodeTwccFeedback(wireSl) {
+			.Ok(v) => v
+			.Err(_) => panic "twcc decode failed"
+		}
+		let dec = gcc.OnTwccFeedback(fb, 2000)
+		b.Keep(dec.estimatedBitrateBps as I64)
+	}
+}
+
+@Bench
+fun BenchAudioLevelParseAndTrack(b: ^testing.Bench) {
+	let rtp = match BuildRtpWithAudioLevel(
+		RtpPacket{
+			marker: false
+			payloadType: 111u8
+			seq: 1u16
+			timestamp: 960u32
+			ssrc: 0x1001u32
+			payload: CloneBytes("opus-payload-20ms".Bytes())
+		},
+		1u8,
+		AudioLevelExt{ voiceActivity: true; levelDbov: 20u8 },
+	) {
+		.Ok(v) => v
+		.Err(_) => panic "build audio level rtp failed"
+	}
+	let tracker = box ActiveSpeakerTracker.New(ActiveSpeakerConfig.Default())
+	_ = tracker.UpdateLevel("alice", 0x1001u32, AudioLevelExt{ voiceActivity: true; levelDbov: 20u8 }, 1000)
+	_ = tracker.UpdateLevel("bob", 0x1002u32, AudioLevelExt{ voiceActivity: true; levelDbov: 32u8 }, 1000)
+	_ = tracker.UpdateLevel("carol", 0x1003u32, AudioLevelExt{ voiceActivity: true; levelDbov: 40u8 }, 1000)
+	let rtpSl = rtp.AsSlice()
+	b.SetBytes(rtpSl.Len())
+	b.Iter { =>
+		let changed = match tracker.UpdateFromRtp("alice", rtpSl, 1u8, 1020) {
+			.Ok(v) => v
+			.Err(_) => panic "parse audio level failed"
+		}
+		b.Keep(if changed { 1 } else { 0 })
+	}
+}
+
+@Bench
+fun BenchDataChannelRelayFanout(b: ^testing.Bench) {
+	let relay = box DataChannelRelay.New(4096, 100)
+	let empty: List[String] = []
+	_ = relay.AddPeer("sender", empty.AsSlice())
+	_ = relay.AddPeer("peer-1", empty.AsSlice())
+	_ = relay.AddPeer("peer-2", empty.AsSlice())
+	_ = relay.AddPeer("peer-3", empty.AsSlice())
+	_ = relay.AddPeer("peer-4", empty.AsSlice())
+	let frame = DataChannelFrame{
+		streamId: 1u16
+		ppid: DC_PPID_STRING
+		seq: 1u32
+		senderId: "sender"
+		label: "chat"
+		reliability: .ReliableOrdered
+		createdAtMs: 1000
+		payload: CloneBytes("Hello conference room from Lin SFU!".Bytes())
+	}
+	b.SetBytes(frame.payload.Len() * 4)
+	b.Iter { =>
+		let out = match relay.RelayFrame(frame, .None, false, 1000) {
+			.Ok(v) => v
+			.Err(_) => panic "relay failed"
+		}
+		var i: I64 = 0
+		for i < out.Len() {
+			_ = relay.AckFrame(out[i].targetPeerId, 1u16, out[i].frame.seq)
+			i += 1
+		}
+		b.Keep(out.Len())
+	}
+}

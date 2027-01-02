@@ -1,0 +1,390 @@
+//! RFC 8888 Congestion Control Feedback (`PT=205, FMT=11`), WebRTC Transport-Wide
+//! Congestion Control (`PT=205, FMT=15`, `transport-cc`) parser/encoder, and
+//! AIMD / GCC bandwidth estimator driving Simulcast downscale and upscale.
+
+/// RTCP RTPFB FMT=11: RFC 8888 Congestion Control Feedback (CCFB).
+pub const RTCP_FMT_CCFB: U8 = 11u8
+/// RTCP RTPFB FMT=15: WebRTC Transport-Wide Congestion Control (TWCC).
+pub const RTCP_FMT_TWCC: U8 = 15u8
+/// RFC 8888 / TWCC RTP header extension URI for transport-wide sequence numbers.
+pub const RTP_EXT_URI_TWCC: String = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+
+/// Per-packet arrival report used by both RFC 8888 CCFB and WebRTC TWCC feedback.
+pub struct TwccPacketStatus {
+	pub seq: U16
+	pub received: Bool
+	/// Arrival time offset in microseconds relative to the feedback base reference time.
+	pub recvDeltaUs: I64
+	/// Explicit Congestion Notification 2-bit codepoint (RFC 8888).
+	pub ecn: U8
+}
+
+/// Decoded WebRTC Transport-Wide CC (`PT=205, FMT=15`) feedback packet.
+pub struct TwccFeedback {
+	pub senderSsrc: U32
+	pub mediaSsrc: U32
+	pub baseSeq: U16
+	/// Signed 24-bit reference time in units of 64 ms.
+	pub referenceTime64Ms: I32
+	pub feedbackPktCount: U8
+	pub packets: List[TwccPacketStatus]
+}
+
+/// Per-SSRC report block inside an RFC 8888 (`PT=205, FMT=11`) feedback packet.
+pub struct Rfc8888SsrcBlock {
+	pub ssrc: U32
+	pub beginSeq: U16
+	pub reports: List[TwccPacketStatus]
+}
+
+/// Decoded RFC 8888 Congestion Control Feedback (`PT=205, FMT=11`) packet.
+pub struct Rfc8888Feedback {
+	pub senderSsrc: U32
+	/// Compact 32-bit NTP report timestamp (middle 32 bits of 64-bit NTP).
+	pub reportTimestampNtp32: U32
+	pub blocks: List[Rfc8888SsrcBlock]
+}
+
+// --- RFC 8888 Congestion Control Feedback (`PT=205, FMT=11`) Codec ---
+
+/// Encodes an RFC 8888 Congestion Control Feedback (`PT=205, FMT=11`) RTCP packet.
+pub fun EncodeRfc8888Feedback(fb: Rfc8888Feedback) -> List[U8] ! WebRtcError {
+	if fb.blocks.Len() == 0 || fb.blocks.Len() > 64 {
+		return .Err(NewWebRtcError(.InvalidInput, "rfc8888: must contain 1..=64 SSRC blocks"))
+	}
+	var payloadBytes: I64 = 4 // report timestamp at end
+	var bi: I64 = 0
+	for bi < fb.blocks.Len() {
+		let cnt = fb.blocks[bi].reports.Len()
+		if cnt > 1024 {
+			return .Err(NewWebRtcError(.InvalidInput, "rfc8888: SSRC block exceeds 1024 reports"))
+		}
+		let reportBytes = cnt * 2
+		let padBytes = if reportBytes % 4 != 0 { 2 } else { 0 }
+		payloadBytes += 8 + reportBytes + padBytes
+		bi += 1
+	}
+	let totalBytes = 8 + payloadBytes
+	let lengthWords = (totalBytes / 4 - 1) as U16
+	let out = List[U8].WithCapacity(totalBytes)
+	out.Push(0x80u8 | RTCP_FMT_CCFB)
+	out.Push(RTCP_PT_RTPFB)
+	PushU16Be(out, lengthWords)
+	PushU32Be(out, fb.senderSsrc)
+	bi = 0
+	for bi < fb.blocks.Len() {
+		let blk = fb.blocks[bi]
+		PushU32Be(out, blk.ssrc)
+		PushU16Be(out, blk.beginSeq)
+		PushU16Be(out, blk.reports.Len() as U16)
+		var ri: I64 = 0
+		for ri < blk.reports.Len() {
+			let r = blk.reports[ri]
+			var entry: U16 = 0u16
+			if r.received {
+				// RFC 8888 §3.1: L=1 (bit 15), ECN (bits 14..13), ATO in 1/1024s (bits 12..0)
+				let ticks = if r.recvDeltaUs <= 0 {
+					0
+				} else {
+					let t = r.recvDeltaUs * 1024 / 1000000
+					if t > 0x1FFE { 0x1FFE } else { t }
+				}
+				entry = 0x8000u16 | (((r.ecn & 0x03u8) as U16) << 13u16) | ((ticks as U16) & 0x1FFFu16)
+			}
+			PushU16Be(out, entry)
+			ri += 1
+		}
+		if blk.reports.Len() % 2 != 0 {
+			PushU16Be(out, 0u16)
+		}
+		bi += 1
+	}
+	PushU32Be(out, fb.reportTimestampNtp32)
+	.Ok(out)
+}
+
+/// Decodes and validates an RFC 8888 Congestion Control Feedback (`PT=205, FMT=11`) RTCP packet.
+pub fun DecodeRfc8888Feedback(buf: Slice[U8]) -> Rfc8888Feedback ! WebRtcError {
+	if buf.Len() < 12 {
+		return .Err(NewWebRtcError(.TruncatedPacket, "rfc8888: truncated feedback packet"))
+	}
+	if ((buf[0] >> 6u8) & 0x03u8) != 2u8 {
+		return .Err(NewWebRtcError(.InvalidVersion, "rfc8888: RTCP version != 2"))
+	}
+	if buf[1] != RTCP_PT_RTPFB || (buf[0] & 0x1Fu8) != RTCP_FMT_CCFB {
+		return .Err(NewWebRtcError(.InvalidInput, "rfc8888: expected PT=205 FMT=11"))
+	}
+	let lengthWords = ReadU16Be(buf, 2) as I64
+	let byteLen = (lengthWords + 1) * 4
+	if lengthWords < 2 || byteLen > buf.Len() {
+		return .Err(NewWebRtcError(.InvalidInput, "rfc8888: invalid RTCP length"))
+	}
+	let senderSsrc = ReadU32Be(buf, 4)
+	let blocksEnd = byteLen - 4
+	let reportTs = ReadU32Be(buf, blocksEnd)
+	let blocks: List[Rfc8888SsrcBlock] = []
+	var pos: I64 = 8
+	for pos < blocksEnd {
+		if pos + 8 > blocksEnd {
+			return .Err(NewWebRtcError(.TruncatedPacket, "rfc8888: truncated SSRC report block header"))
+		}
+		let ssrc = ReadU32Be(buf, pos)
+		let beginSeq = ReadU16Be(buf, pos + 4)
+		let numReports = ReadU16Be(buf, pos + 6) as I64
+		pos += 8
+		let reportBytes = numReports * 2
+		let paddedBytes = if numReports % 2 != 0 {
+			reportBytes + 2
+		} else {
+			reportBytes
+		}
+		if pos + paddedBytes > blocksEnd {
+			return .Err(NewWebRtcError(.TruncatedPacket, "rfc8888: report entries overflow packet"))
+		}
+		let reports = List[TwccPacketStatus].WithCapacity(numReports)
+		var i: I64 = 0
+		for i < numReports {
+			let entry = ReadU16Be(buf, pos + i * 2)
+			let received = (entry & 0x8000u16) != 0u16
+			let ecn = ((entry >> 13u16) & 0x03u16) as U8
+			let atoTicks = (entry & 0x1FFFu16) as I64
+			let deltaUs = if received {
+				atoTicks * 1000000 / 1024
+			} else {
+				0
+			}
+			reports.Push(TwccPacketStatus{
+				seq: beginSeq + i as U16
+				received: received
+				recvDeltaUs: deltaUs
+				ecn: ecn
+			})
+			i += 1
+		}
+		pos += paddedBytes
+		blocks.Push(Rfc8888SsrcBlock{ ssrc: ssrc; beginSeq: beginSeq; reports: reports })
+	}
+	.Ok(Rfc8888Feedback{
+		senderSsrc: senderSsrc
+		reportTimestampNtp32: reportTs
+		blocks: blocks
+	})
+}
+
+// --- WebRTC Transport-Wide CC (`PT=205, FMT=15`) Codec ---
+
+/// Encodes a WebRTC Transport-Wide CC (`PT=205, FMT=15`) RTCP feedback packet using 2-bit status
+/// vector chunks and 250-microsecond small/large receive deltas.
+pub fun EncodeTwccFeedback(fb: TwccFeedback) -> List[U8] ! WebRtcError {
+	let n = fb.packets.Len()
+	if n == 0 || n > 1024 {
+		return .Err(NewWebRtcError(.InvalidInput, "twcc: packet status count must be 1..=1024"))
+	}
+	// Encode 2-bit status symbols into 7-symbol status vector chunks (T=1, S=1).
+	let chunks = List[U16].WithCapacity((n + 6) / 7)
+	let deltas = List[U8].WithCapacity(n * 2)
+	var prevDeltaUs: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		var chunk: U16 = 0xC000u16 // T=1 (status vector), S=1 (2-bit symbols)
+		var slot: I64 = 0
+		for slot < 7 && i < n {
+			let p = fb.packets[i]
+			var sym: U16 = 0u16 // not received
+			if p.received {
+				let stepUs = p.recvDeltaUs - prevDeltaUs
+				prevDeltaUs = p.recvDeltaUs
+				let q = stepUs / 250
+				if q >= 0 && q <= 255 {
+					sym = 1u16 // small delta (1 byte, unsigned 0..255 * 250us)
+					deltas.Push(q as U8)
+				} else {
+					let clamped = if q < -32768 {
+						-32768
+					} else if q > 32767 {
+						32767
+					} else {
+						q
+					}
+					sym = 2u16 // large/negative delta (2 bytes, signed 16-bit * 250us)
+					let u = (clamped & 0xFFFF) as U16
+					PushU16Be(deltas, u)
+				}
+			}
+			let shift = (12 - slot * 2) as U16
+			chunk = chunk | (sym << shift)
+			slot += 1
+			i += 1
+		}
+		chunks.Push(chunk)
+	}
+	let rawLen = 20 + chunks.Len() * 2 + deltas.Len()
+	let padLen = (4 - rawLen % 4) % 4
+	let totalLen = rawLen + padLen
+	let lengthWords = (totalLen / 4 - 1) as U16
+	let out = List[U8].WithCapacity(totalLen)
+	let vByte: U8 = if padLen > 0 {
+		0xA0u8 | RTCP_FMT_TWCC
+	} else {
+		0x80u8 | RTCP_FMT_TWCC
+	}
+	out.Push(vByte)
+	out.Push(RTCP_PT_RTPFB)
+	PushU16Be(out, lengthWords)
+	PushU32Be(out, fb.senderSsrc)
+	PushU32Be(out, fb.mediaSsrc)
+	PushU16Be(out, fb.baseSeq)
+	PushU16Be(out, n as U16)
+	let ref24 = (fb.referenceTime64Ms as U32) & 0x00FFFFFFu32
+	PushU24Be(out, ref24)
+	out.Push(fb.feedbackPktCount)
+	var ci: I64 = 0
+	for ci < chunks.Len() {
+		PushU16Be(out, chunks[ci])
+		ci += 1
+	}
+	out.AppendSlice(deltas.AsSlice())
+	if padLen > 0 {
+		var pi: I64 = 0
+		for pi < padLen - 1 {
+			out.Push(0u8)
+			pi += 1
+		}
+		out.Push(padLen as U8)
+	}
+	.Ok(out)
+}
+
+/// Decodes a WebRTC Transport-Wide CC (`PT=205, FMT=15`) packet (supports run-length,
+/// 1-bit status vector, and 2-bit status vector chunks).
+pub fun DecodeTwccFeedback(buf: Slice[U8]) -> TwccFeedback ! WebRtcError {
+	if buf.Len() < 20 {
+		return .Err(NewWebRtcError(.TruncatedPacket, "twcc: truncated feedback packet"))
+	}
+	if ((buf[0] >> 6u8) & 0x03u8) != 2u8 {
+		return .Err(NewWebRtcError(.InvalidVersion, "twcc: RTCP version != 2"))
+	}
+	if buf[1] != RTCP_PT_RTPFB || (buf[0] & 0x1Fu8) != RTCP_FMT_TWCC {
+		return .Err(NewWebRtcError(.InvalidInput, "twcc: expected PT=205 FMT=15"))
+	}
+	let lengthWords = ReadU16Be(buf, 2) as I64
+	let byteLen = (lengthWords + 1) * 4
+	if lengthWords < 4 || byteLen > buf.Len() {
+		return .Err(NewWebRtcError(.InvalidInput, "twcc: invalid RTCP length"))
+	}
+	var payloadEnd = byteLen
+	if ((buf[0] >> 5u8) & 1u8) != 0u8 {
+		let pad = buf[byteLen - 1] as I64
+		if pad == 0 || pad > byteLen - 20 {
+			return .Err(NewWebRtcError(.InvalidInput, "twcc: invalid padding byte"))
+		}
+		payloadEnd = byteLen - pad
+	}
+	let senderSsrc = ReadU32Be(buf, 4)
+	let mediaSsrc = ReadU32Be(buf, 8)
+	let baseSeq = ReadU16Be(buf, 12)
+	let statusCount = ReadU16Be(buf, 14) as I64
+	if statusCount == 0 || statusCount > 4096 {
+		return .Err(NewWebRtcError(.InvalidInput, "twcc: status count out of bounds"))
+	}
+	let rawRef = ReadU24Be(buf, 16)
+	let refSigned: I32 = if (rawRef & 0x800000u32) != 0u32 {
+		(rawRef | 0xFF000000u32) as I32
+	} else {
+		rawRef as I32
+	}
+	let fbCount = buf[19]
+
+	let syms = List[U8].WithCapacity(statusCount)
+	var pos: I64 = 20
+	for syms.Len() < statusCount {
+		if pos + 2 > payloadEnd {
+			return .Err(NewWebRtcError(.TruncatedPacket, "twcc: truncated packet chunk"))
+		}
+		let chunk = ReadU16Be(buf, pos)
+		pos += 2
+		if (chunk & 0x8000u16) == 0u16 {
+			// Run-length chunk: T=0, S (2 bits), run length (13 bits)
+			let sym = ((chunk >> 13u16) & 0x03u16) as U8
+			let runLen = (chunk & 0x1FFFu16) as I64
+			var r: I64 = 0
+			for r < runLen && syms.Len() < statusCount {
+				syms.Push(sym)
+				r += 1
+			}
+		} else if (chunk & 0x4000u16) == 0u16 {
+			// 1-bit status vector: 14 symbols
+			var bit: I64 = 13
+			for bit >= 0 && syms.Len() < statusCount {
+				let sym = ((chunk >> (bit as U16)) & 1u16) as U8
+				syms.Push(sym)
+				bit -= 1
+			}
+		} else {
+			// 2-bit status vector: 7 symbols
+			var slot: I64 = 0
+			for slot < 7 && syms.Len() < statusCount {
+				let shift = (12 - slot * 2) as U16
+				let sym = ((chunk >> shift) & 0x03u16) as U8
+				syms.Push(sym)
+				slot += 1
+			}
+		}
+	}
+
+	let packets = List[TwccPacketStatus].WithCapacity(statusCount)
+	var accDeltaUs: I64 = 0
+	var i: I64 = 0
+	for i < statusCount {
+		let sym = syms[i]
+		let seq = baseSeq + i as U16
+		if sym == 0u8 || sym == 3u8 {
+			packets.Push(TwccPacketStatus{
+				seq: seq
+				received: false
+				recvDeltaUs: 0
+				ecn: 0u8
+			})
+		} else if sym == 1u8 {
+			if pos + 1 > payloadEnd {
+				return .Err(NewWebRtcError(.TruncatedPacket, "twcc: truncated small recv delta"))
+			}
+			accDeltaUs += buf[pos] as I64 * 250
+			pos += 1
+			packets.Push(TwccPacketStatus{
+				seq: seq
+				received: true
+				recvDeltaUs: accDeltaUs
+				ecn: 0u8
+			})
+		} else {
+			if pos + 2 > payloadEnd {
+				return .Err(NewWebRtcError(.TruncatedPacket, "twcc: truncated large recv delta"))
+			}
+			let raw16 = ReadU16Be(buf, pos)
+			let signed16: I64 = if (raw16 & 0x8000u16) != 0u16 {
+				raw16 as I64 - 65536
+			} else {
+				raw16 as I64
+			}
+			pos += 2
+			accDeltaUs += signed16 * 250
+			packets.Push(TwccPacketStatus{
+				seq: seq
+				received: true
+				recvDeltaUs: accDeltaUs
+				ecn: 0u8
+			})
+		}
+		i += 1
+	}
+
+	.Ok(TwccFeedback{
+		senderSsrc: senderSsrc
+		mediaSsrc: mediaSsrc
+		baseSeq: baseSeq
+		referenceTime64Ms: refSigned
+		feedbackPktCount: fbCount
+		packets: packets
+	})
+}

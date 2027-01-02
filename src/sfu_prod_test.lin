@@ -1,0 +1,567 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.sync
+
+@Test
+fun TestSimulcastRidParsingKeyframeSwitchAndPli(t: ^testing.Test) {
+	// 1. Verify RFC 8285 one-byte RID header extension build & parse + invalid rejection.
+	let idrPayload = List[U8].WithCapacity(4)
+	idrPayload.Push(0x65u8) // H.264 IDR NAL (type 5)
+	idrPayload.Push(0x88u8)
+	idrPayload.Push(0x84u8)
+	idrPayload.Push(0x01u8)
+	let pkt = RtpPacket{
+		marker: true
+		payloadType: 96u8
+		seq: 10u16
+		timestamp: 90000u32
+		ssrc: 0x3333u32
+		payload: idrPayload
+	}
+	let rawWithRid = match BuildRtpWithOneByteExt(pkt, 3u8, "f".Bytes()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildRtpWithOneByteExt failed: " + e.ToString())
+			return
+		}
+	}
+	match ParseRtpRidExtension(rawWithRid.AsSlice(), 3u8) {
+		.Ok(.Some(rid)) => t.Equal(rid, "f")
+		_ => t.Fail("expected rid='f'")
+	}
+	t.Assert(IsH264KeyframePayload(idrPayload.AsSlice()))
+	let pFrame: Array[U8, 2] = [0x41u8, 0x9Au8]
+	t.Assert(!IsH264KeyframePayload(pFrame.AsSlice()))
+	let vp8Key: Array[U8, 3] = [0x10u8, 0x00u8, 0x9Du8] // S=1, PID=0, P=0
+	t.Assert(IsVp8KeyframePayload(vp8Key.AsSlice()))
+	let vp8Inter: Array[U8, 3] = [0x10u8, 0x01u8, 0x9Du8] // P=1 interframe
+	t.Assert(!IsVp8KeyframePayload(vp8Inter.AsSlice()))
+
+	// 2. Verify Simulcast q/h/f selection, keyframe-aligned switching, and PLI cooldown.
+	var sel = SimulcastSelector.Default360_720_1080(0xAA00u32, 0x1111u32, 0x2222u32, 0x3333u32)
+	match sel.AddSubscriber("sub-1", 0x9001u32, "q") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("AddSubscriber failed: " + e.ToString())
+	}
+	match sel.SelectLayerForBitrate(2000000u64) {
+		.Some(r) => t.Equal(r, "f")
+		.None => t.Fail("expected layer f")
+	}
+	match sel.SelectLayerForBitrate(900000u64) {
+		.Some(r) => t.Equal(r, "h")
+		.None => t.Fail("expected layer h")
+	}
+	match sel.SelectLayerForBitrate(50000u64) {
+		.Some(r) => t.Equal(r, "q")
+		.None => t.Fail("expected fallback layer q")
+	}
+
+	// Forward 2 packets on current layer "q"
+	let r1 = match sel.RoutePacket("sub-1", "q", 3000u32, true, 1000) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Fail("route q1 failed")
+			return
+		}
+	}
+	t.Assert(r1.forward)
+	t.Equal(r1.activeRid, "q")
+	t.Equal(r1.outSeq, 1u16)
+
+	// Request switch to "f" -> emits PLI targeting 0x3333u32
+	let pliBytes = match sel.RequestLayerSwitch("sub-1", "f", 1100) {
+		.Ok(.Some(p)) => p
+		_ => {
+			t.Fail("expected PLI packet on RequestLayerSwitch")
+			return
+		}
+	}
+	match DecodeRtcpPli(pliBytes.AsSlice()) {
+		.Ok(pli) => {
+			t.Equal(pli.senderSsrc, 0xAA00u32)
+			t.Equal(pli.mediaSsrc, 0x3333u32)
+		}
+		.Err(e) => t.Fail("DecodeRtcpPli failed: " + e.ToString())
+	}
+
+	// Non-keyframe on "f" must NOT switch yet; "q" keeps forwarding smoothly.
+	let rWait = match sel.RoutePacket("sub-1", "f", 90000u32, false, 1200) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Fail("route f non-key failed")
+			return
+		}
+	}
+	t.Assert(!rWait.forward)
+	t.Assert(!rWait.switched)
+	t.Assert(rWait.pliPacket.IsNone()) // throttled (<500ms since 1100)
+
+	let rStillQ = match sel.RoutePacket("sub-1", "q", 6000u32, false, 1250) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Fail("route q2 failed")
+			return
+		}
+	}
+	t.Assert(rStillQ.forward)
+	t.Equal(rStillQ.activeRid, "q")
+	t.Equal(rStillQ.outSeq, 2u16)
+
+	// Keyframe arrives on "f" via RTP buffer with RID extension -> atomic switch + monotonic seq/ts!
+	let rSwitch = match sel.RouteRtpBuffer("sub-1", rawWithRid.AsSlice(), 3u8, .H264, 1700) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("RouteRtpBuffer switch failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(rSwitch.forward)
+	t.Assert(rSwitch.switched)
+	t.Equal(rSwitch.activeRid, "f")
+	t.Equal(rSwitch.outSeq, 3u16)
+	t.Assert(rSwitch.outTimestamp > rStillQ.outTimestamp)
+
+	// Layer failure on "f" falls back to active lower layer and emits PLI.
+	let fbPlis = sel.SetLayerActive("f", false, 2300)
+	t.Equal(fbPlis.Len(), 1)
+	t.Equal(sel.subscribers[0].desiredRid, "h")
+}
+
+@Test
+fun TestTwccAndRfc8888CodecAndGccDrivesSimulcast(t: ^testing.Test) {
+	// 1. WebRTC TWCC (PT=205, FMT=15) round-trip with lost packet, small delta, and large delta.
+	let twccIn = TwccFeedback{
+		senderSsrc: 0x10203040u32
+		mediaSsrc: 0x50607080u32
+		baseSeq: 100u16
+		referenceTime64Ms: 1024i32
+		feedbackPktCount: 7u8
+		packets: [
+			TwccPacketStatus{
+				seq: 100u16
+				received: true
+				recvDeltaUs: 1000
+				ecn: 0u8
+			},
+			TwccPacketStatus{
+				seq: 101u16
+				received: false
+				recvDeltaUs: 0
+				ecn: 0u8
+			},
+			TwccPacketStatus{
+				seq: 102u16
+				received: true
+				recvDeltaUs: 11000
+				ecn: 0u8
+			},
+			TwccPacketStatus{
+				seq: 103u16
+				received: true
+				recvDeltaUs: 91000
+				ecn: 0u8
+			},
+		]
+	}
+	let twccWire = match EncodeTwccFeedback(twccIn) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeTwccFeedback failed: " + e.ToString())
+			return
+		}
+	}
+	let twccOut = match DecodeTwccFeedback(twccWire.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("DecodeTwccFeedback failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(twccOut.baseSeq, 100u16)
+	t.Equal(twccOut.referenceTime64Ms, 1024i32)
+	t.Equal(twccOut.packets.Len(), 4)
+	t.Assert(twccOut.packets[0].received)
+	t.Assert(!twccOut.packets[1].received)
+	t.Equal(twccOut.packets[2].recvDeltaUs, 11000)
+	t.Equal(twccOut.packets[3].recvDeltaUs, 91000)
+
+	// 2. RFC 8888 CCFB (PT=205, FMT=11) round-trip with ECN and ATO ticks.
+	let ccfbIn = Rfc8888Feedback{
+		senderSsrc: 0xAABBCCDDu32
+		reportTimestampNtp32: 0x12345678u32
+		blocks: [
+			Rfc8888SsrcBlock{
+				ssrc: 0x3333u32
+				beginSeq: 500u16
+				reports: [
+					TwccPacketStatus{
+						seq: 500u16
+						received: true
+						recvDeltaUs: 10000
+						ecn: 1u8
+					},
+					TwccPacketStatus{
+						seq: 501u16
+						received: false
+						recvDeltaUs: 0
+						ecn: 0u8
+					},
+					TwccPacketStatus{
+						seq: 502u16
+						received: true
+						recvDeltaUs: 30000
+						ecn: 2u8
+					},
+				]
+			},
+		]
+	}
+	let ccfbWire = match EncodeRfc8888Feedback(ccfbIn) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeRfc8888Feedback failed: " + e.ToString())
+			return
+		}
+	}
+	let ccfbOut = match DecodeRfc8888Feedback(ccfbWire.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("DecodeRfc8888Feedback failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ccfbOut.reportTimestampNtp32, 0x12345678u32)
+	t.Equal(ccfbOut.blocks.Len(), 1)
+	t.Equal(ccfbOut.blocks[0].reports.Len(), 3)
+	t.Equal(ccfbOut.blocks[0].reports[0].ecn, 1u8)
+	t.Assert(!ccfbOut.blocks[0].reports[1].received)
+	t.Equal(ccfbOut.blocks[0].reports[2].ecn, 2u8)
+
+	// Truncated/corrupt packet rejection.
+	let shortBuf: Array[U8, 8] = Array.Zero()
+	t.Assert(DecodeTwccFeedback(shortBuf.AsSlice()).IsErr())
+	t.Assert(DecodeRfc8888Feedback(shortBuf.AsSlice()).IsErr())
+
+	// 3. AIMD/GCC estimator drives Simulcast downscale on delay spike + loss, then upscale when clean.
+	var cfg = GccConfig.Default()
+	cfg.initialBitrateBps = 2200000u64
+	cfg.upscaleHoldMs = 1000
+	cfg.downscaleHoldMs = 200
+	var gcc = GccBandwidthEstimator.New(cfg)
+	let sel = box SimulcastSelector.Default360_720_1080(0xAA00u32, 0x1111u32, 0x2222u32, 0x3333u32)
+	_ = sel.AddSubscriber("sub-bwe", 0x8001u32, "f")
+
+	// Inject severe congestion: +40ms queuing delay growth + 20% packet loss across 3 rounds.
+	var seq: U16 = 1u16
+	var round: I64 = 0
+	for round < 4 {
+		let statuses: List[TwccPacketStatus] = []
+		var k: I64 = 0
+		for k < 5 {
+			let sendUs = (round * 200 + k * 20) * 1000
+			gcc.RecordSentPacket(seq, sendUs)
+			let recvUs = sendUs + k * 45000 // +45ms per-packet queueing delay
+			statuses.Push(TwccPacketStatus{
+				seq: seq
+				received: k != 2
+				recvDeltaUs: recvUs
+				ecn: 0u8
+			})
+			seq = seq + 1u16
+			k += 1
+		}
+		_ = gcc.OnPacketStatuses(statuses.AsSlice(), 1000 + round * 300)
+		round += 1
+	}
+	t.Assert(gcc.estimatedBitrateBps < 1800000u64)
+	let downPli = match gcc.DriveSimulcast(sel, "sub-bwe", 2500) {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("DriveSimulcast downscale failed")
+			return
+		}
+	}
+	t.Assert(downPli.IsSome())
+	t.Assert(sel.subscribers[0].awaitingKeyframe)
+	// Deliver keyframe on target lower layer to complete switch.
+	let targetAfterDown = sel.subscribers[0].desiredRid
+	let swDown = match sel.RoutePacket("sub-bwe", targetAfterDown, 120000u32, true, 2600) {
+		.Ok(r) => r
+		.Err(_) => {
+			t.Fail("RoutePacket downscale failed")
+			return
+		}
+	}
+	t.Assert(swDown.switched)
+	t.Equal(swDown.activeRid, targetAfterDown)
+
+	// Now feed clean zero-loss, zero-queueing feedback to ramp BWE back up above 1.8 Mbps.
+	round = 0
+	for round < 16 {
+		let statuses: List[TwccPacketStatus] = []
+		var k: I64 = 0
+		for k < 5 {
+			let sendUs = (round * 200 + k * 20) * 1000
+			gcc.RecordSentPacket(seq, sendUs)
+			statuses.Push(TwccPacketStatus{
+				seq: seq
+				received: true
+				recvDeltaUs: sendUs
+				ecn: 0u8
+			})
+			seq = seq + 1u16
+			k += 1
+		}
+		_ = gcc.OnPacketStatuses(statuses.AsSlice(), 3000 + round * 200)
+		round += 1
+	}
+	t.Assert(gcc.estimatedBitrateBps >= 1800000u64)
+	let upPli = match gcc.DriveSimulcast(sel, "sub-bwe", 7000) {
+		.Ok(p) => p
+		.Err(_) => {
+			t.Fail("DriveSimulcast upscale failed")
+			return
+		}
+	}
+	t.Assert(upPli.IsSome())
+	t.Equal(sel.subscribers[0].desiredRid, "f")
+}
+
+@Test
+fun TestAudioLevelRfc6464AndActiveSpeakerHysteresis(t: ^testing.Test) {
+	// 1. RFC 6464 byte & RTP header extension round-trip.
+	let ext = AudioLevelExt{ voiceActivity: true; levelDbov: 18u8 }
+	let b = EncodeAudioLevelByte(ext)
+	t.Equal(b, 0x92u8) // 0x80 | 18
+	let dec = DecodeAudioLevelByte(b)
+	t.Assert(dec.voiceActivity)
+	t.Equal(dec.levelDbov, 18u8)
+
+	let rtpPkt = RtpPacket{
+		marker: false
+		payloadType: 111u8
+		seq: 42u16
+		timestamp: 960u32
+		ssrc: 0x1001u32
+		payload: CloneBytes("opus-frame".Bytes())
+	}
+	let rtpWire = match BuildRtpWithAudioLevel(rtpPkt, 1u8, ext) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("BuildRtpWithAudioLevel failed: " + e.ToString())
+			return
+		}
+	}
+	match ParseRtpAudioLevel(rtpWire.AsSlice(), 1u8) {
+		.Ok(.Some(parsed)) => {
+			t.Assert(parsed.voiceActivity)
+			t.Equal(parsed.levelDbov, 18u8)
+		}
+		_ => t.Fail("ParseRtpAudioLevel missed extId=1")
+	}
+
+	// 2. Active Speaker Top-K tracker with 6 dB hysteresis & switchHoldMs anti-flicker.
+	var cfg = ActiveSpeakerConfig.Default()
+	cfg.topK = 2
+	cfg.hysteresisDb = 6u8
+	cfg.switchHoldMs = 300
+	cfg.hangoverMs = 1000
+	var tracker = ActiveSpeakerTracker.New(cfg)
+
+	let changed1 = match tracker.UpdateFromRtp("alice", rtpWire.AsSlice(), 1u8, 1000) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("UpdateFromRtp failed")
+			return
+		}
+	}
+	t.Assert(changed1)
+	_ = tracker.UpdateLevel("bob", 0x1002u32, AudioLevelExt{ voiceActivity: true; levelDbov: 24u8 }, 1020)
+	// Silent participant (V=false or level > 65) must not enter Top-K.
+	_ = tracker.UpdateLevel("muted", 0x1003u32, AudioLevelExt{ voiceActivity: false; levelDbov: 10u8 }, 1030)
+
+	let top1 = tracker.TopSpeakers(1050)
+	t.Equal(top1.Len(), 2)
+	t.Equal(top1[0].participantId, "alice")
+	t.Equal(top1[1].participantId, "bob")
+
+	// Carol is slightly louder than Bob (22 dBov vs 24 dBov = 2 dB < 6 dB hysteresis):
+	// must NOT flicker-displace Bob immediately!
+	_ = tracker.UpdateLevel("carol", 0x1004u32, AudioLevelExt{ voiceActivity: true; levelDbov: 22u8 }, 1100)
+	let topFlicker = tracker.TopSpeakers(1150)
+	t.Equal(topFlicker.Len(), 2)
+	t.Equal(topFlicker[1].participantId, "bob")
+
+	// Carol sustains loudness past switchHoldMs (300ms) -> cleanly takes slot #2!
+	_ = tracker.UpdateLevel("carol", 0x1004u32, AudioLevelExt{ voiceActivity: true; levelDbov: 20u8 }, 1450)
+	let topSustained = tracker.TopSpeakers(1450)
+	t.Equal(topSustained.Len(), 2)
+	t.Equal(topSustained[0].participantId, "alice")
+	t.Equal(topSustained[1].participantId, "carol")
+
+	// After hangoverMs elapses for Alice (1000+1000=2000), Carol (1450+1000=2450) becomes dominant.
+	match tracker.DominantSpeaker(2200) {
+		.Some(dom) => t.Equal(dom.participantId, "carol")
+		.None => t.Fail("expected carol as dominant speaker at 2200ms")
+	}
+	// Once Carol's hangover also elapses (2500 > 2450), room is silent.
+	t.Assert(tracker.DominantSpeaker(2500).IsNone())
+}
+
+@Test
+fun TestDataChannelRelayDcepReliabilityAndRace(t: ^testing.Test) {
+	// 1. RFC 8832 DCEP DATA_CHANNEL_OPEN & ACK round-trip.
+	let openIn = DataChannelOpen{
+		reliability: .PartialRetransmitUnordered(2u16)
+		priority: 256u16
+		label: "whiteboard"
+		protocol: "wb-v1"
+	}
+	let openWire = match EncodeDataChannelOpen(openIn) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeDataChannelOpen failed: " + e.ToString())
+			return
+		}
+	}
+	let openOut = match DecodeDataChannelOpen(openWire.AsSlice()) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("DecodeDataChannelOpen failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(openOut.label, "whiteboard")
+	t.Equal(openOut.protocol, "wb-v1")
+	t.Equal(openOut.priority, 256u16)
+	t.Equal(EncodeDataChannelAck()[0], DCEP_MSG_ACK)
+
+	// 2. Wire frame round-trip.
+	let chatFrame = DataChannelFrame{
+		streamId: 1u16
+		ppid: DC_PPID_STRING
+		seq: 1u32
+		senderId: "alice"
+		label: "chat"
+		reliability: .ReliableOrdered
+		createdAtMs: 1000
+		payload: CloneBytes("hello room".Bytes())
+	}
+	let wire = match EncodeDataChannelWireFrame(chatFrame) {
+		.Ok(w) => w
+		.Err(_) => {
+			t.Fail("EncodeDataChannelWireFrame failed")
+			return
+		}
+	}
+	let decoded = match DecodeDataChannelWireFrame(wire.AsSlice(), "alice", 1000) {
+		.Ok(f) => f
+		.Err(_) => {
+			t.Fail("DecodeDataChannelWireFrame failed")
+			return
+		}
+	}
+	t.Equal(decoded.label, "chat")
+	t.Equal(String.FromBytes(decoded.payload.AsSlice()), "hello room")
+
+	// 3. Room fanout for reliable chat, partial-retransmit whiteboard, and partial-lifetime captions.
+	var relay = DataChannelRelay.New(4, 100)
+	let allSubs: List[String] = []
+	let captionOnly: List[String] = ["captions"]
+	_ = relay.AddPeer("alice", allSubs.AsSlice())
+	_ = relay.AddPeer("bob", allSubs.AsSlice())
+	_ = relay.AddPeer("cc-bot", captionOnly.AsSlice())
+
+	// Chat goes to bob (excludes sender alice & caption-only cc-bot).
+	let chatOut = match relay.RelayFrame(chatFrame, .None, false, 1000) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Fail("RelayFrame chat failed")
+			return
+		}
+	}
+	t.Equal(chatOut.Len(), 1)
+	t.Equal(chatOut[0].targetPeerId, "bob")
+
+	// Whiteboard stroke (max 1 retransmit) -> bob only.
+	let wbFrame = DataChannelFrame{
+		streamId: 3u16
+		ppid: DC_PPID_BINARY
+		seq: 1u32
+		senderId: "alice"
+		label: "whiteboard"
+		reliability: .PartialRetransmitUnordered(1u16)
+		createdAtMs: 1000
+		payload: CloneBytes("stroke-01".Bytes())
+	}
+	_ = relay.RelayFrame(wbFrame, .None, false, 1000)
+
+	// Live caption (max lifetime 150ms) -> bob & cc-bot.
+	let capFrame = DataChannelFrame{
+		streamId: 5u16
+		ppid: DC_PPID_STRING
+		seq: 1u32
+		senderId: "alice"
+		label: "captions"
+		reliability: .PartialLifetimeUnordered(150u16)
+		createdAtMs: 1000
+		payload: CloneBytes("welcome everyone".Bytes())
+	}
+	let capOut = match relay.RelayFrame(capFrame, .None, false, 1010) {
+		.Ok(d) => d
+		.Err(_) => {
+			t.Fail("RelayFrame captions failed")
+			return
+		}
+	}
+	t.Equal(capOut.Len(), 2)
+
+	// Poll at 1120ms: chat & whiteboard retransmit; captions still within 150ms.
+	let retx1 = relay.PollRetransmissions(1120)
+	t.Assert(retx1.Len() >= 2)
+	// Poll at 1250ms: captions expire (>150ms) and whiteboard exceeds maxRetransmits=1; reliable chat stays!
+	_ = relay.PollRetransmissions(1250)
+	t.Assert(relay.stats.droppedExpired >= 2)
+	t.Assert(relay.stats.droppedMaxRetransmits >= 1)
+	t.Equal(relay.PendingCount("bob"), 1) // reliable chat frame still protected!
+	t.Assert(relay.AckFrame("bob", 1u16, chatOut[0].frame.seq))
+	t.Equal(relay.PendingCount("bob"), 0)
+
+	// 4. Concurrent --race stress on Mutex-protected relay.
+	var rInit = DataChannelRelay.New(64, 100)
+	_ = rInit.AddPeer("p1", allSubs.AsSlice())
+	_ = rInit.AddPeer("p2", allSubs.AsSlice())
+	let mtx = Mutex[DataChannelRelay].New(rInit)
+	let wg = sync.WaitGroup.New()
+	let noTarget: ?String = .None
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		wg.Add(1)
+		_ = spawn {
+			var k: I64 = 0
+			for k < 20 {
+				mtx.With { r =>
+					let f = DataChannelFrame{
+						streamId: 1u16
+						ppid: DC_PPID_STRING
+						seq: (k + 1) as U32
+						senderId: if wid % 2 == 0 { "p1" } else { "p2" }
+						label: "chat"
+						reliability: .ReliableOrdered
+						createdAtMs: 2000 + k
+						payload: CloneBytes("msg".Bytes())
+					}
+					_ = r.RelayFrame(f, noTarget, false, 2000 + k)
+				}
+				k += 1
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	let totalRelayed = mtx.With { r => r.stats.framesRelayed }
+	t.Assert(totalRelayed > 0)
+}
