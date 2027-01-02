@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>webrtc (Lin) vs Pion vs libdatachannel vs str0m · Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of webrtc 0.1.3 for the Lin Programming Language (Lin Lang) against Pion (Go), libdatachannel (C++), and str0m (Rust) across 0-FFI pure-Lin portability, Sans-IO WHIP/WHEP &amp; SFU architecture, SRTP/RS-FEC, and current browser interop &amp; SCTP gaps.">
+  <link rel="canonical" href="https://lin-community.github.io/webrtc/vs/pion-libdatachannel-str0m/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/webrtc/vs/pion-libdatachannel-str0m/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/webrtc/vs/pion-libdatachannel-str0m/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="webrtc · Lin Programming Language">
+  <meta property="og:title" content="webrtc 0.1.3 (Lin Lang) vs Pion vs libdatachannel vs str0m">
+  <meta property="og:description" content="Compare pure-Lin webrtc 0.1.3 against Pion (Go), libdatachannel (C++), and str0m (Rust) on FFI surface, Sans-IO design, WHIP/WHEP/SFU focus, and honest limitations.">
+  <meta property="og:url" content="https://lin-community.github.io/webrtc/vs/pion-libdatachannel-str0m/">
+  <meta property="og:image" content="https://lin-community.github.io/webrtc/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="webrtc (Lin) vs Pion vs libdatachannel vs str0m · Lin Programming Language">
+  <meta name="twitter:description" content="Honest technical comparison of pure-Lin webrtc 0.1.3 against Pion (Go), libdatachannel (C++), and str0m (Rust).">
+  <meta name="twitter:image" content="https://lin-community.github.io/webrtc/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "webrtc 0.1.3 (Lin Programming Language) vs Pion vs libdatachannel vs str0m",
+    "description": "Honest technical comparison of pure-Lin webrtc 0.1.3 against Pion (Go), libdatachannel (C++), and str0m (Rust).",
+    "url": "https://lin-community.github.io/webrtc/vs/pion-libdatachannel-str0m/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "webrtc",
+      "softwareVersion": "0.1.3",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/webrtc",
+      "url": "https://lin-community.github.io/webrtc/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/webrtc.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/webrtc.svg" width="30" height="30" alt="">
+        <span class="brand-word">webrtc</span>
+        <span class="brand-ver">v0.1.3</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/ice-dtls-srtp-datachannel/">Protocol Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">webrtc</a>
+          <span>/</span>
+          <span>Comparison</span>
+        </div>
+
+        <h1>webrtc (Lin) vs Pion vs libdatachannel vs str0m</h1>
+        <p class="subpage-lead">
+          <strong>webrtc 0.1.3</strong> is a 100% safe pure-Lin (<code>0 unsafe</code>, <code>0 FFI</code>) Sans-IO WebRTC <strong>WHIP/WHEP &amp; SFU</strong> core for the <strong>Lin Programming Language</strong>. Rather than claiming parity with decade-old browser-peer stacks, this comparison lays out the exact architectural strengths and current gaps against <strong>Pion</strong> (Go), <strong>libdatachannel</strong> (C++), and <strong>str0m</strong> (Rust).
+        </p>
+
+        <h2>Side-by-Side Architecture Matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>webrtc 0.1.3 (Lin Lang)</th>
+                <th>Pion (Go)</th>
+                <th>libdatachannel (C++)</th>
+                <th>str0m (Rust)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Language &amp; FFI Surface</strong></td>
+                <td><strong>100% pure safe Lin</strong> (<code>0 unsafe</code>, <code>0 FFI</code>); single pure-Lin dep <code>lin-community/erasure</code>.</td>
+                <td>Pure Go (<code>pion/dtls</code>, <code>pion/srtp</code>, <code>pion/ice</code>, <code>pion/sctp</code>); zero CGO by default.</td>
+                <td>C++17 wrapping OpenSSL / MbedTLS / GnuTLS, libjuice, libSRTP, and usrsctp.</td>
+                <td>Pure Rust Sans-IO core; delegates DTLS crypto to OpenSSL / Dimpl / Rust crypto backends.</td>
+              </tr>
+              <tr>
+                <td><strong>I/O Model</strong></td>
+                <td><strong>Sans-IO core</strong> (<code>WhipWhepServer</code>, <code>DtlsTransport</code>, <code>SfuRouter</code>) + optional native <code>WebRtcUdpBatchSocket</code> (<code>sendmmsg</code>/<code>recvmmsg</code>, GSO/GRO).</td>
+                <td>Goroutine-driven I/O with W3C <code>PeerConnection</code> API.</td>
+                <td>Threaded C++ event loop with C &amp; C++ bindings.</td>
+                <td>Pure Sans-IO state machine (<code>Rtc</code> poll/handle loop).</td>
+              </tr>
+              <tr>
+                <td><strong>Cross-Compile Portability</strong></td>
+                <td>Checks cleanly with <code>0 warnings</code> across <code>native</code>, <code>x86_64-linux</code>, <code>x86_64-windows</code>, <code>wasm32-wasi</code>, and <code>js-none</code>.</td>
+                <td>Strong native cross-compile; WASM builds bridge to browser WebRTC API.</td>
+                <td>Requires C/C++ cross-toolchain and linked native TLS/SRTP/SCTP libraries.</td>
+                <td>Native Rust targets; WASM requires pure-Rust DTLS backend selection.</td>
+              </tr>
+              <tr>
+                <td><strong>ICE &amp; NAT Traversal</strong></td>
+                <td><strong>Server-side ICE-Lite</strong> (RFC 5389 / 8445) with <code>3x</code> anti-amplification budget, <code>MAX_ICE_PEERS = 64</code>, 487 Role Conflict. No Full ICE / TURN yet.</td>
+                <td>Full ICE + ICE-Lite + STUN/TURN client &amp; server ecosystem.</td>
+                <td>Full ICE + ICE-Lite + STUN/TURN via libjuice.</td>
+                <td>Full ICE + ICE-Lite + STUN (external TURN wiring).</td>
+              </tr>
+              <tr>
+                <td><strong>DTLS &amp; SRTP</strong></td>
+                <td>DTLS 1.2/1.3 record codec, stateless HVR cookies, X25519+Ed25519 cert pinning, <code>EXTRACTOR-dtls_srtp</code>; zero-alloc SRTP AES-GCM (<code>1.4 &mu;s</code>, <code>852.7 MB/s</code>) &amp; CM-HMAC-SHA1-80 (<code>32.9 &mu;s</code>).</td>
+                <td>Mature DTLS 1.2 &amp; SRTP/SRTCP with broad browser cipher interop.</td>
+                <td>Mature DTLS &amp; SRTP via OpenSSL/MbedTLS + libSRTP.</td>
+                <td>Mature DTLS &amp; SRTP with browser-tested cipher suites and BWE.</td>
+              </tr>
+              <tr>
+                <td><strong>WHIP/WHEP, SFU &amp; RS-FEC</strong></td>
+                <td><strong>Built-in</strong>: Sans-IO <code>WhipWhepServer</code> (RFC 9725 + Trickle ICE <code>PATCH</code>), 1-to-N <code>SfuRouter</code>, NACK/PLI/FIR ring buffer, and <code>erasure</code> Reed-Solomon FEC (<code>284.1 &mu;s</code>).</td>
+                <td>Provided by upper-layer projects (e.g. LiveKit, Ion-SFU, MediaMTX).</td>
+                <td>PeerConnection + media track primitives; SFU/WHIP built by applications.</td>
+                <td>Core RTC engine + media/BWE; WHIP/WHEP &amp; SFU built by applications.</td>
+              </tr>
+              <tr>
+                <td><strong>SCTP / DataChannel</strong></td>
+                <td><strong>Not yet implemented</strong> (SDP <code>m=application</code> parsed &amp; serialized; <code>DTLS_CT_APPLICATION_DATA</code> constant defined, no SCTP/DCEP yet).</td>
+                <td>Full RFC 4960/8831 SCTP + RFC 8832 DataChannel.</td>
+                <td>Full SCTP + DataChannel (usrsctp).</td>
+                <td>Full pure-Rust SCTP + DataChannel.</td>
+              </tr>
+              <tr>
+                <td><strong>Browser Interoperability</strong></td>
+                <td><strong>Pending</strong> (unit, protocol, RS-FEC, and native UDP loopback tests pass; Chrome/Firefox/Safari interop not yet certified).</td>
+                <td>Production-proven against Chrome, Firefox, Safari, and mobile SDKs.</td>
+                <td>Production-proven against Chrome, Firefox, Safari, and native peers.</td>
+                <td>Production-proven against Chrome, Firefox, and Safari.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>When to Choose webrtc 0.1.3 (Lin Programming Language)</h2>
+        <ul>
+          <li><strong>Pure-Lin SFU &amp; WHIP/WHEP Servers</strong>: You are building media relays, low-latency ingest/egress gateways, or telemetry/video pipelines in Lin and want zero C/OpenSSL/libSRTP build friction.</li>
+          <li><strong>Deterministic Sans-IO Testing &amp; WASI Embedding</strong>: Because <code>WhipWhepServer</code>, <code>IceLiteAgent</code>, <code>DtlsTransport</code>, <code>SrtpContext</code>, and <code>SfuRouter</code> take byte slices and return byte lists without owning sockets, you can fuzz, replay, and run the exact same protocol core inside <code>wasm32-wasi</code> or native <code>WebRtcUdpBatchSocket</code> loops.</li>
+          <li><strong>Built-in Reed-Solomon Packet Group FEC</strong>: Applications running over lossy links can call <code>EncodeMediaFecGroup</code> and <code>RecoverMediaFecGroup</code> directly (e.g., <code>k=16, parity=4</code> tolerating 20% packet loss at <code>55.6 MB/s</code>) alongside RTCP NACK/PLI/FIR.</li>
+        </ul>
+
+        <h2>When Pion, libdatachannel, or str0m Is the Better Choice Today</h2>
+        <ul>
+          <li><strong>Immediate Public Browser Compatibility</strong>: Until <code>webrtc</code> completes external Chrome/Firefox/Safari DTLS/ICE interop certification (including standard X.509 ECDSA P-256 certificates and full DTLS 1.2/1.3 cipher negotiation against browser stacks), Pion, libdatachannel, or str0m should be used for public-internet browser endpoints.</li>
+          <li><strong>P2P Full ICE / TURN &amp; DataChannels</strong>: If your workload depends on peer-to-peer NAT hole-punching (Full ICE), TURN allocation/relays, or bidirectional SCTP DataChannels, pick one of the mature stacks above until those layers land on the <code>webrtc</code> roadmap.</li>
+          <li><strong>Congestion Control (TWCC / GCC)</strong>: <code>webrtc 0.1.3</code> provides RTP/RTCP NACK/PLI/FIR and RS-FEC, not Google Congestion Control (GCC) bandwidth estimation.</li>
+        </ul>
+
+        <div class="callout">
+          <strong>Next Step:</strong> Walk through the concrete wire flow and Lin APIs in the <a href="../../guides/ice-dtls-srtp-datachannel/" style="text-decoration:underline;font-weight:700;">ICE-Lite, DTLS, SRTP, RS-FEC &amp; DataChannel Status Guide</a>.
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>webrtc v0.1.3 &middot; Apache-2.0 &middot; Lin Programming Language</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="../../guides/ice-dtls-srtp-datachannel/">Protocol Guide</a> &middot; <a href="../../llms.txt">llms.txt</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>

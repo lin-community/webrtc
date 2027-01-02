@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="wrtc-bg" x1="8" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="wrtc-wave" x1="16" y1="16" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ecfeff"/>
+      <stop offset="100%" stop-color="#bae6fd"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#wrtc-bg)"/>
+  <circle cx="32" cy="32" r="5.5" fill="#ffffff"/>
+  <path d="M22.5 22.5a13.5 13.5 0 0 0 0 19" stroke="url(#wrtc-wave)" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M41.5 22.5a13.5 13.5 0 0 1 0 19" stroke="url(#wrtc-wave)" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M16 16a22.6 22.6 0 0 0 0 32" stroke="#cffafe" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.82"/>
+  <path d="M48 16a22.6 22.6 0 0 1 0 32" stroke="#cffafe" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.82"/>
+  <circle cx="32" cy="14" r="2.6" fill="#ecfeff"/>
+  <circle cx="32" cy="50" r="2.6" fill="#ecfeff"/>
+</svg>

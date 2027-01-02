@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ICE-Lite, DTLS 1.2/1.3, SRTP, RS-FEC &amp; DataChannel Guide · webrtc for Lin Lang</title>
+  <meta name="description" content="Hands-on protocol walkthrough for webrtc 0.1.3 in the Lin Programming Language: SDP Offer/Answer, STUN/ICE-Lite connectivity checks, DTLS 1.2/1.3 handshake and EXTRACTOR-dtls_srtp key export, SRTP/SRTCP encryption, RTCP NACK/PLI/FIR, RS-FEC recovery, and honest SCTP/DataChannel status.">
+  <link rel="canonical" href="https://lin-community.github.io/webrtc/guides/ice-dtls-srtp-datachannel/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/webrtc/guides/ice-dtls-srtp-datachannel/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/webrtc/guides/ice-dtls-srtp-datachannel/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="webrtc · Lin Programming Language">
+  <meta property="og:title" content="ICE-Lite, DTLS 1.2/1.3, SRTP, RS-FEC &amp; DataChannel Guide — webrtc 0.1.3">
+  <meta property="og:description" content="Step-by-step pure-Lin walkthrough of SDP, STUN/ICE-Lite, DTLS key export, SRTP/SRTCP, RTCP feedback, RS-FEC, and current SCTP/DataChannel scope.">
+  <meta property="og:url" content="https://lin-community.github.io/webrtc/guides/ice-dtls-srtp-datachannel/">
+  <meta property="og:image" content="https://lin-community.github.io/webrtc/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ICE-Lite, DTLS, SRTP &amp; DataChannel Guide · Lin Programming Language">
+  <meta name="twitter:description" content="Hands-on protocol walkthrough for webrtc 0.1.3 in pure Lin.">
+  <meta name="twitter:image" content="https://lin-community.github.io/webrtc/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "ICE-Lite, DTLS 1.2/1.3, SRTP, RS-FEC & DataChannel Guide for webrtc 0.1.3",
+    "description": "Hands-on protocol walkthrough of SDP negotiation, STUN/ICE-Lite, DTLS key export, SRTP/SRTCP encryption, RTCP NACK/PLI/FIR, RS-FEC, and honest SCTP/DataChannel status in Lin Programming Language.",
+    "url": "https://lin-community.github.io/webrtc/guides/ice-dtls-srtp-datachannel/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "webrtc",
+      "softwareVersion": "0.1.3",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/webrtc",
+      "url": "https://lin-community.github.io/webrtc/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/webrtc.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/webrtc.svg" width="30" height="30" alt="">
+        <span class="brand-word">webrtc</span>
+        <span class="brand-ver">v0.1.3</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/pion-libdatachannel-str0m/">vs Pion / str0m</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">webrtc</a>
+          <span>/</span>
+          <span>Protocol Guide</span>
+        </div>
+
+        <h1>ICE-Lite, DTLS 1.2/1.3, SRTP, RS-FEC &amp; DataChannel Guide</h1>
+        <p class="subpage-lead">
+          This guide walks through every wire stage inside <strong>webrtc 0.1.3</strong> for the <strong>Lin Programming Language</strong> — from HTTP WHIP/WHEP SDP signaling down to RFC 7983 UDP demultiplexing, SRTP/SRTCP encryption, RTCP feedback, Reed-Solomon FEC, and an honest accounting of where SCTP/DataChannel stands in <code>src/</code> today.
+        </p>
+
+        <h2>1. Install &amp; Create a Sans-IO WHIP/WHEP Server</h2>
+        <p>Add <code>lin-community/webrtc</code> (<code>lin = "&gt;=0.22.0"</code>) to your <code>lin.toml</code>, derive an Ed25519 self-signed <code>DtlsIdentity</code>, and initialize <code>WhipWhepServer</code>:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>Stage 1 &middot; SDP Negotiation &amp; WHIP/WHEP Setup</span>
+            <button class="code-copy" type="button" data-copy="import webrtc
+
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, &quot;webrtc.local&quot;)
+let iceAddr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
+	bearerToken: &quot;secret-token&quot;
+	iceAddr: iceAddr
+	identity: identity
+	cookieSecret: cookieKey
+	preferredProfile: .AeadAes128Gcm
+	maxSessions: 32
+})
+
+// POST /whip/room1 with Content-Type: application/sdp
+let resp = server.HandleHttp(webrtc.WhipHttpRequest{
+	method: &quot;POST&quot;
+	path: &quot;/whip/room1&quot;
+	authorization: &quot;Bearer secret-token&quot;
+	contentType: &quot;application/sdp&quot;
+	ifMatch: &quot;&quot;
+	body: remoteOfferSdp
+})
+// Returns HTTP 201 Created, Location: /whip/pub-1, ETag, and CRLF SDP Answer">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>import webrtc
+
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, "webrtc.local")
+let iceAddr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
+	bearerToken: "secret-token"
+	iceAddr: iceAddr
+	identity: identity
+	cookieSecret: cookieKey
+	preferredProfile: .AeadAes128Gcm
+	maxSessions: 32
+})
+
+// POST /whip/room1 with Content-Type: application/sdp
+let resp = server.HandleHttp(webrtc.WhipHttpRequest{
+	method: "POST"
+	path: "/whip/room1"
+	authorization: "Bearer secret-token"
+	contentType: "application/sdp"
+	ifMatch: ""
+	body: remoteOfferSdp
+})
+// Returns HTTP 201 Created, Location: /whip/pub-1, ETag, and CRLF SDP Answer</code></pre>
+        </div>
+        <p>Under the hood, <code>HandleHttp</code> enforces constant-time Bearer token comparison, parses the offer with <code>ParseSdp</code> (bounded to <code>65,536</code> bytes, <code>1,024</code> lines, and <code>16</code> media sections), builds an ICE-Lite answer via <code>BuildIceLiteAnswer</code> (forcing <code>recvonly</code> for WHIP publishers and <code>sendonly</code> for WHEP subscribers), and supports Trickle ICE via <code>PATCH /whep/&lt;id&gt;</code> with <code>application/trickle-ice-sdpfrag</code> and <code>ETag</code>/<code>If-Match</code> validation.</p>
+
+        <h2>2. RFC 7983 UDP Demux &amp; STUN / ICE-Lite Verification</h2>
+        <p>Once UDP datagrams arrive on the media socket (via <code>WebRtcUdpBatchSocket</code> on native or any custom loop on WASI), pass them to <code>server.ProcessUdpPacket(sessionId, pkt, peer)</code>. The first byte routes packets strictly per RFC 7983:</p>
+        <ul>
+          <li><strong><code>0..=3</code> (STUN)</strong>: Validated by <code>IsStunPacket</code> (20-byte header + magic cookie <code>0x2112A442</code>, capped at <code>MAX_STUN_PACKET_LEN = 1280</code>) and handled by <code>IceLiteAgent.HandleBindingRequest</code>. Verifies HMAC-SHA1 <code>MESSAGE-INTEGRITY</code> in constant time, checks CRC-32 <code>FINGERPRINT</code> (XOR <code>0x5354554E</code>), enforces a <code>3x</code> anti-amplification budget before address verification, tracks up to <code>MAX_ICE_PEERS = 64</code> peers, and handles 487 Role Conflict.</li>
+          <li><strong><code>20..=63</code> (DTLS)</strong>: Rejected with <code>WebRtcErrorKind.Unauthorized</code> until <code>ice.IsPeerVerified(peer)</code> is true — preventing unverified peers from triggering DTLS cryptographic work.</li>
+          <li><strong><code>128..=191</code> (SRTP / SRTCP)</strong>: Rejected until DTLS completes and SRTP contexts are installed. <code>IsRtcpPacket</code> separates RTCP packets (payload type byte <code>192..=223</code>) from RTP on an <code>rtcp-mux</code> socket.</li>
+        </ul>
+
+        <h2>3. DTLS 1.2 / 1.3 Handshake &amp; RFC 5764 Key Export</h2>
+        <p><code>DtlsTransport</code> runs a full Sans-IO handshake over 13-byte DTLS records (<code>DTLS_VERSION_1_2 = 0xFEFD</code> default handshake version; <code>DTLS_VERSION_1_3 = 0xFEFC</code> accepted by the record codec):</p>
+        <ol>
+          <li><strong>Stateless DoS Protection</strong>: Initial <code>ClientHello</code> receives a <code>HelloVerifyRequest</code> carrying a 32-byte HMAC-SHA256 cookie (<code>ComputeDtlsCookie</code>) bound to <code>peerTag</code> and <code>clientRandom</code>.</li>
+          <li><strong>Key Exchange &amp; Fingerprint Pinning</strong>: Performs X25519 ECDHE and authenticates the peer's Ed25519 self-signed certificate blob against the SDP <code>a=fingerprint:sha-256</code> digest in constant time.</li>
+          <li><strong>Anti-Replay &amp; Fragmentation</strong>: Dual-epoch 64-packet <code>DtlsReplayWindow</code> (epoch 0 and epoch 1) plus bounded <code>DtlsFragmentReassembler</code> (<code>MAX_DTLS_HANDSHAKE_LEN = 16384</code>).</li>
+          <li><strong><code>use_srtp</code> &amp; Key Export</strong>: Negotiates <code>SRTP_PROFILE_AEAD_AES_128_GCM</code> (<code>0x0007</code>) or <code>SRTP_PROFILE_AES128_CM_HMAC_SHA1_80</code> (<code>0x0001</code>) via extension <code>0x000E</code>, then derives client/server master keys (16B) and salts (12B GCM / 14B CM-HMAC) using <code>ExportSrtpKeyingMaterial</code> (<code>EXTRACTOR-dtls_srtp</code>).</li>
+        </ol>
+
+        <h2>4. SRTP / SRTCP Protection &amp; 1-to-N SFU Fanout</h2>
+        <p>Once exported, <code>SrtpContext</code> protects RTP and RTCP packets with 48-bit index / ROC wraparound estimation (<code>EstimateSrtpIndex</code>) and 64-packet sliding replay windows (<code>SrtpReplayWindow</code>) that advance <em>only after</em> authentication passes:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>Stage 4 &middot; Zero-Alloc SRTP Seal/Unseal &amp; RS-FEC Recovery</span>
+            <button class="code-copy" type="button" data-copy="import webrtc
+
+let exported = try serverDtls.ExportSrtpKeyingMaterial()
+let prof = try webrtc.SrtpProfile.FromDtlsId(exported.profile)
+var srtp = try webrtc.SrtpContext.New(
+	prof,
+	exported.serverMasterKey.AsSlice(),
+	exported.serverMasterSalt.AsSlice(),
+)
+
+// Zero-alloc hot path (852.7 MB/s, 1.4 us, 0 B / 0 allocs for AES-GCM)
+var wireBuf: List[U8] = List[U8].WithCapacity(1500)
+try srtp.ProtectRtpInto(plainRtpBytes, wireBuf)
+
+// Protect a 16-packet media group with 4 Reed-Solomon parity packets (20% loss tolerance)
+let fecGroup = try webrtc.EncodeMediaFecGroup(groupId, mediaSlices, 4)
+let recovered = try webrtc.RecoverMediaFecGroup(groupId, 16, 4, survivingSlices)
+
+// Scrub session keys on teardown
+srtp.Zeroize()">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>import webrtc
+
+let exported = try serverDtls.ExportSrtpKeyingMaterial()
+let prof = try webrtc.SrtpProfile.FromDtlsId(exported.profile)
+var srtp = try webrtc.SrtpContext.New(
+	prof,
+	exported.serverMasterKey.AsSlice(),
+	exported.serverMasterSalt.AsSlice(),
+)
+
+// Zero-alloc hot path (852.7 MB/s, 1.4 us, 0 B / 0 allocs for AES-GCM)
+var wireBuf: List[U8] = List[U8].WithCapacity(1500)
+try srtp.ProtectRtpInto(plainRtpBytes, wireBuf)
+
+// Protect a 16-packet media group with 4 Reed-Solomon parity packets (20% loss tolerance)
+let fecGroup = try webrtc.EncodeMediaFecGroup(groupId, mediaSlices, 4)
+let recovered = try webrtc.RecoverMediaFecGroup(groupId, 16, 4, survivingSlices)
+
+// Scrub session keys on teardown
+srtp.Zeroize()</code></pre>
+        </div>
+        <p>Inside <code>SfuRouter</code>, <code>IngestPublisherSrtp</code> decrypts each inbound publisher packet once, caches it in a 256-slot <code>RtpRetransmitBuffer</code>, rewrites each subscriber's independent <code>outSsrc</code> and <code>nextSeq</code>, and re-encrypts with that subscriber's <code>sendSrtp</code>. When a subscriber sends an SRTCP <strong>Generic NACK</strong> (<code>PT=205 FMT=1</code>), <code>HandleSubscriberSrtcp</code> resolves cached packets from that subscriber's ring buffer; on <strong>PLI</strong> (<code>PT=206 FMT=1</code>) or <strong>FIR</strong> (<code>PT=206 FMT=4</code>), it emits a protected SRTCP keyframe request upstream to the publisher.</p>
+
+        <h2>5. Honest Status: SCTP &amp; WebRTC DataChannel in 0.1.3</h2>
+        <div class="callout">
+          <strong>What Exists vs What Is Not Implemented Yet (Verified in <code>webrtc/src/</code>):</strong>
+          <ul style="margin-top:8px;margin-bottom:0;">
+            <li><strong>SDP Layer Ready:</strong> <code>src/sdp_parse.lin</code> and <code>src/sdp_codec.lin</code> parse and serialize <code>m=application 9 UDP/DTLS/SCTP webrtc-datachannel</code> media descriptions (covered by unit tests in <code>src/webrtc_test.lin</code>).</li>
+            <li><strong>DTLS Record Constant Defined:</strong> <code>src/dtls_record.lin</code> defines <code>DTLS_CT_APPLICATION_DATA = 23u8</code> and decodes record headers carrying that content type.</li>
+            <li><strong>Not Yet Implemented:</strong> <code>src/dtls_handshake.lin</code> currently ignores non-handshake records after handshake completion, and <code>webrtc 0.1.3</code> does <strong>not</strong> yet include an RFC 4960 / RFC 8831 SCTP association engine or RFC 8832 DataChannel Establishment Protocol (DCEP) stack. Use <code>0.1.3</code> for RTP/SRTP/RTCP media (WHIP/WHEP &amp; SFU); SCTP DataChannels remain future roadmap work.</li>
+          </ul>
+        </div>
+
+        <h2>6. Local Verification Commands</h2>
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>Verify Cross-Target Purity &amp; Tests</span>
+            <button class="code-copy" type="button" data-copy="lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin check --target x86_64-linux --deny-warnings .
+lin check --target wasm32-wasi --deny-warnings .
+lin test --no-cache .">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin check --target x86_64-linux --deny-warnings .
+lin check --target wasm32-wasi --deny-warnings .
+lin test --no-cache .</code></pre>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>webrtc v0.1.3 &middot; Apache-2.0 &middot; Lin Programming Language</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="../../vs/pion-libdatachannel-str0m/">vs Pion / str0m</a> &middot; <a href="../../llms.txt">llms.txt</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>webrtc 0.1.3 · Pure-Lin WebRTC WHIP/WHEP &amp; SFU Core for Lin Programming Language</title>
+  <meta name="description" content="webrtc 0.1.3 for the Lin Programming Language (Lin Lang): 100% safe pure-Lin (0 unsafe, 0 FFI) WebRTC WHIP/WHEP &amp; SFU protocol core with STUN/ICE-Lite, SDP, DTLS 1.2/1.3, SRTP/SRTCP (AES-GCM &amp; AES-CM-HMAC-SHA1-80), RTCP NACK/PLI/FIR, and Reed-Solomon FEC.">
+  <link rel="canonical" href="https://lin-community.github.io/webrtc/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/webrtc/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/webrtc/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/webrtc/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="webrtc · Lin Programming Language">
+  <meta property="og:title" content="webrtc 0.1.3 · Pure-Lin WebRTC WHIP/WHEP &amp; SFU Core for Lin Lang">
+  <meta property="og:description" content="100% safe pure-Lin WebRTC protocol core (0 unsafe, 0 FFI): STUN/ICE-Lite, SDP, DTLS 1.2/1.3, 852.7 MB/s SRTP AES-GCM, RTCP NACK/PLI/FIR, RS-FEC, and Sans-IO WHIP/WHEP.">
+  <meta property="og:url" content="https://lin-community.github.io/webrtc/">
+  <meta property="og:image" content="https://lin-community.github.io/webrtc/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="webrtc 0.1.3 · Pure-Lin WebRTC WHIP/WHEP &amp; SFU Core for Lin Programming Language">
+  <meta name="twitter:description" content="Pure-Lin WebRTC WHIP/WHEP &amp; SFU core: STUN/ICE-Lite, SDP, DTLS 1.2/1.3, SRTP/SRTCP AES-GCM &amp; CM-HMAC-SHA1-80, RTCP NACK/PLI/FIR, and RS-FEC.">
+  <meta name="twitter:image" content="https://lin-community.github.io/webrtc/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "webrtc",
+    "alternateName": "webrtc for Lin Programming Language",
+    "applicationCategory": "NetworkingApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.3",
+    "codeRepository": "https://github.com/lin-community/webrtc",
+    "url": "https://lin-community.github.io/webrtc/",
+    "description": "Pure-Lin WebRTC WHIP/WHEP & SFU core (0 unsafe, 0 FFI): STUN/ICE-Lite, SDP, DTLS 1.2/1.3, SRTP/SRTCP (AES-GCM & AES-CM-HMAC-SHA1-80), RTCP NACK/PLI/FIR, and RS-FEC."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/webrtc.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-radio" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4m8.4-8.4a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2m14.2-14.2a10 10 0 0 1 0 14.2"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#inspector">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/webrtc.svg" width="30" height="30" alt="">
+        <span class="brand-word">webrtc</span>
+        <span class="brand-ver">v0.1.3</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#inspector">Pipeline</a>
+        <a href="#stack">Protocols</a>
+        <a href="#modules">Modules</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/pion-libdatachannel-str0m/">vs Pion / str0m</a>
+        <a href="guides/ice-dtls-srtp-datachannel/">Protocol Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/webrtc" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.1.3 &middot; 0 unsafe &middot; 0 FFI &middot; Sans-IO</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">Pure-Lin WebRTC WHIP/WHEP &amp; SFU Protocol Core.</h1>
+          <p class="hero-lead">
+            <strong>webrtc</strong> brings a 100% safe pure-Lin real-time media stack to the <strong>Lin Programming Language</strong>: RFC 5389/8445 STUN &amp; ICE-Lite, RFC 4566/8829 SDP Offer/Answer, DTLS 1.2/1.3 with X25519+Ed25519 &amp; <code>EXTRACTOR-dtls_srtp</code>, zero-alloc SRTP/SRTCP (AES-GCM &amp; AES-CM-HMAC-SHA1-80), RTCP NACK/PLI/FIR, Reed-Solomon FEC, and 1-to-N SFU fanout across 5 targets.
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#inspector">
+              <svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg>
+              <span>Inspect Media Pipeline</span>
+            </a>
+            <a class="btn secondary" href="guides/ice-dtls-srtp-datachannel/">
+              <span>Protocol Walkthrough</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/webrtc">
+              <span>lin add lin-community/webrtc</span>
+              <span class="copied-tag" data-copy-label>Copy</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">852.7 MB/s</div>
+              <div class="kpi-lbl">SRTP GCM (0 B / 0 allocs)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">1.4 &mu;s</div>
+              <div class="kpi-lbl">SRTP GCM Seal+Unseal</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">0 / 0</div>
+              <div class="kpi-lbl">unsafe &amp; C FFI lines</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">5 Targets</div>
+              <div class="kpi-lbl">Native, Linux, Win, WASI, JS</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>whip_whep.lin &middot; Sans-IO WHIP/WHEP Server</span>
+            <button class="code-copy" type="button" data-copy="import webrtc
+
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, &quot;webrtc.local&quot;)
+let addr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
+	bearerToken: &quot;secret-token&quot;
+	iceAddr: addr
+	identity: identity
+	cookieSecret: cookieKey
+	preferredProfile: .AeadAes128Gcm
+	maxSessions: 32
+})
+
+let resp = server.HandleHttp(req)
+// Feed incoming UDP datagrams (STUN / DTLS / SRTP / SRTCP)
+let out = try server.ProcessUdpPacket(sessionId, pkt, peer)">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>import webrtc
+
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, "webrtc.local")
+let addr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
+	bearerToken: "secret-token"
+	iceAddr: addr
+	identity: identity
+	cookieSecret: cookieKey
+	preferredProfile: .AeadAes128Gcm
+	maxSessions: 32
+})
+
+let resp = server.HandleHttp(req)
+// Feed incoming UDP datagrams (STUN / DTLS / SRTP / SRTCP)
+let out = try server.ProcessUdpPacket(sessionId, pkt, peer)</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="inspector" aria-labelledby="inspTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Interactive Proof Block</div>
+          <h2 id="inspTitle">WebRTC Media Pipeline &amp; Packet Overhead Inspector</h2>
+          <p>Toggle real <code>webrtc 0.1.3</code> protection parameters to inspect exact RFC 7983 / DTLS / SRTP / SRTCP framing overhead, verified Apple Silicon benchmarks, and copyable pure-Lin code.</p>
+        </div>
+
+        <div class="inspector-grid">
+          <div class="panel">
+            <h3>Configure Pipeline Parameters</h3>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">SRTP Cipher Profile (RFC 5764 <code>use_srtp</code>)</span>
+              <div class="seg-row" role="group" aria-label="SRTP Cipher">
+                <button class="seg-btn active" type="button" data-srtp="gcm">AEAD_AES_128_GCM (0x0007)</button>
+                <button class="seg-btn" type="button" data-srtp="cm">AES_CM_128_HMAC_SHA1_80 (0x0001)</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">DTLS Record Version</span>
+              <div class="seg-row" role="group" aria-label="DTLS Version">
+                <button class="seg-btn active" type="button" data-dtls="1.2">DTLS 1.2 (0xFEFD)</button>
+                <button class="seg-btn" type="button" data-dtls="1.3">DTLS 1.3 (0xFEFC)</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">RTCP Feedback Message</span>
+              <div class="seg-row" role="group" aria-label="RTCP Feedback">
+                <button class="seg-btn active" type="button" data-rtcp="nack">NACK (PT=205 FMT=1)</button>
+                <button class="seg-btn" type="button" data-rtcp="pli">PLI (PT=206 FMT=1)</button>
+                <button class="seg-btn" type="button" data-rtcp="fir">FIR (PT=206 FMT=4)</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">Reed-Solomon FEC (<code>lin-community/erasure</code>)</span>
+              <div class="seg-row" role="group" aria-label="RS-FEC Redundancy">
+                <button class="seg-btn" type="button" data-fec="off">Off</button>
+                <button class="seg-btn" type="button" data-fec="k16m2">k=16, m=2 (11.1%)</button>
+                <button class="seg-btn active" type="button" data-fec="k16m4">k=16, m=4 (20.0%)</button>
+              </div>
+            </div>
+
+            <div class="stage-list" id="pipelineStages" aria-live="polite"></div>
+            <div class="metric-strip" id="pipelineMetrics" aria-live="polite"></div>
+            <div class="posture-badges" id="pipelineBadges" aria-live="polite"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>Generated Lin Pipeline Snippet (webrtc 0.1.3)</span>
+              <button class="code-copy" id="copyPipelineCode" type="button" data-copy="">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>Copy Lin Code</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code id="pipelineCodeOut"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="stack" aria-labelledby="stackTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">RFC &amp; Protocol Matrix</div>
+          <h2 id="stackTitle">Six Layered Subsystems, Zero C Toolchains</h2>
+          <p>Every wire parser, state machine, anti-replay window, and cryptographic transform is implemented directly in memory-safe Lin with strict bounds checking and explicit key zeroization.</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg></div>
+            <h3>STUN &amp; ICE-Lite</h3>
+            <p>RFC 5389 / RFC 8445 Binding Request/Response/Error codec with magic cookie <code>0x2112A442</code>, IPv4/IPv6 <code>XOR-MAPPED-ADDRESS</code>, constant-time HMAC-SHA1 <code>MESSAGE-INTEGRITY</code>, CRC-32 <code>FINGERPRINT</code>, <code>3x</code> anti-amplification budget, <code>MAX_ICE_PEERS = 64</code>, and 487 Role Conflict.</p>
+            <div class="card-meta">src/stun.lin &middot; src/stun_ice.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>Strict SDP Offer / Answer</h3>
+            <p>RFC 4566 / 8829 / 8841 <code>ParseSdp</code>, <code>SerializeSdp</code>, and <code>BuildIceLiteAnswer</code> for <code>video</code>, <code>audio</code>, and <code>application</code> sections with <code>BUNDLE</code>, <code>rtcp-mux</code>, <code>rtpmap</code>, <code>fmtp</code>, <code>rtcp-fb</code> (<code>nack</code>, <code>nack pli</code>, <code>ccm fir</code>), <code>ssrc</code>, and hard 64 KiB / 1024-line DoS caps.</p>
+            <div class="card-meta">src/sdp.lin &middot; sdp_parse.lin &middot; sdp_codec.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></div>
+            <h3>DTLS 1.2 / 1.3 &amp; Key Export</h3>
+            <p>13-byte record header codec, dual-epoch 64-packet <code>DtlsReplayWindow</code>, bounded <code>DtlsFragmentReassembler</code>, stateless HMAC-SHA256 <code>HelloVerifyRequest</code> cookies, X25519 ECDHE + Ed25519 <code>a=fingerprint:sha-256</code> pinning, RFC 5764 <code>use_srtp</code>, and <code>EXTRACTOR-dtls_srtp</code>.</p>
+            <div class="card-meta">src/dtls*.lin &middot; Explicit Zeroize()</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>Zero-Alloc SRTP / SRTCP</h3>
+            <p>RFC 3711 <code>SRTP_AES128_CM_HMAC_SHA1_80</code> and RFC 7714 <code>SRTP_AEAD_AES_128_GCM</code> with 48-bit index / ROC wraparound estimation, 64-packet anti-replay committed strictly after auth verification, and <code>ProtectRtpInto</code> / <code>UnprotectRtpInto</code> zero-alloc paths.</p>
+            <div class="card-meta">src/srtp.lin &middot; src/srtp_kdf.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></div>
+            <h3>RTCP Feedback, RS-FEC &amp; SFU</h3>
+            <p>Generic NACK (PT=205 FMT=1), PLI (PT=206 FMT=1), FIR (PT=206 FMT=4), bounded power-of-2 <code>RtpRetransmitBuffer</code>, <code>lin-community/erasure</code> Reed-Solomon packet group FEC, and 1-to-N <code>SfuRouter</code> with independent per-subscriber SSRCs, sequence numbers, and SRTP contexts.</p>
+            <div class="card-meta">src/rtcp_fec_sfu.lin &middot; src/sfu.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>WHIP/WHEP &amp; Batch UDP</h3>
+            <p>Sans-IO <code>WhipWhepServer</code> handles <code>POST/DELETE /whip</code>, <code>POST/PATCH/DELETE /whep</code> (Trickle ICE + <code>ETag</code>/<code>If-Match</code>), constant-time Bearer auth, and RFC 7983 demux. Native builds add <code>WebRtcUdpBatchSocket</code> (<code>sendmmsg</code>/<code>recvmmsg</code> + UDP GSO/GRO).</p>
+            <div class="card-meta">src/whip_whep.lin &middot; src/udp_batch.lin</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="modules" aria-labelledby="modTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Modular Source Architecture</div>
+          <h2 id="modTitle">Sans-IO Core + Target-Gated Native Batch I/O</h2>
+          <p>All 17 non-test modules in <code>src/</code> stay concise (&le; 546 lines each). Only <code>src/udp_batch.lin</code> is gated with <code>@file:When(BuildTarget.HAS_NET)</code>, keeping the entire Sans-IO WebRTC engine cleanly portable to <code>wasm32-wasi</code> and <code>js-none</code>.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Module(s)</th>
+                <th>Target Scope</th>
+                <th>Key Public Types &amp; Functions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>stun.lin</code>, <code>stun_ice.lin</code></td>
+                <td>All 5 targets</td>
+                <td><code>StunAddr</code>, <code>StunMessage</code>, <code>IsStunPacket</code>, <code>EncodeStunMessage</code>, <code>ParseStunMessage</code>, <code>IceCandidate</code>, <code>IceLiteAgent</code></td>
+              </tr>
+              <tr>
+                <td><code>sdp.lin</code>, <code>sdp_parse.lin</code>, <code>sdp_codec.lin</code></td>
+                <td>All 5 targets</td>
+                <td><code>SdpSession</code>, <code>SdpMedia</code>, <code>SdpDirection</code>, <code>SdpSetup</code>, <code>ParseSdp</code>, <code>SerializeSdp</code>, <code>BuildIceLiteAnswer</code></td>
+              </tr>
+              <tr>
+                <td><code>dtls.lin</code>, <code>dtls_record.lin</code>, <code>dtls_crypto.lin</code>, <code>dtls_handshake.lin</code></td>
+                <td>All 5 targets</td>
+                <td><code>DtlsIdentity</code>, <code>DtlsTransport</code>, <code>DtlsReplayWindow</code>, <code>DtlsFragmentReassembler</code>, <code>ComputeDtlsCookie</code>, <code>ExportSrtpKeyingMaterial</code></td>
+              </tr>
+              <tr>
+                <td><code>srtp.lin</code>, <code>srtp_kdf.lin</code></td>
+                <td>All 5 targets</td>
+                <td><code>SrtpProfile</code>, <code>SrtpContext</code>, <code>ProtectRtpInto</code>, <code>UnprotectRtpInto</code>, <code>ProtectRtcp</code>, <code>UnprotectRtcp</code>, <code>EstimateSrtpIndex</code></td>
+              </tr>
+              <tr>
+                <td><code>rtcp_fec_sfu.lin</code>, <code>sfu.lin</code></td>
+                <td>All 5 targets</td>
+                <td><code>RtpPacket</code>, <code>RtcpNack</code>, <code>RtcpPli</code>, <code>RtcpFir</code>, <code>RtpRetransmitBuffer</code>, <code>EncodeMediaFecGroup</code>, <code>RecoverMediaFecGroup</code>, <code>SfuRouter</code></td>
+              </tr>
+              <tr>
+                <td><code>whip_whep.lin</code></td>
+                <td>All 5 targets</td>
+                <td><code>WhipWhepConfig</code>, <code>WhipHttpRequest</code>, <code>WhipHttpResponse</code>, <code>WhipWhepServer</code>, <code>UdpDemuxResult</code></td>
+              </tr>
+              <tr>
+                <td><code>udp_batch.lin</code></td>
+                <td><code>HAS_NET</code> (Native)</td>
+                <td><code>WebRtcUdpBatchConfig</code>, <code>WebRtcUdpBatchSocket</code> (<code>SendBatch</code>/<code>RecvBatch</code>, <code>SetUdpGsoSegmentSize</code>, <code>SetUdpGro</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">README-Verified Benchmarks</div>
+          <h2 id="benchTitle">Measured Throughput &amp; Zero-Alloc Hot Paths</h2>
+          <p>Recorded in <code>webrtc/README.md</code> on Apple Silicon (<code>aarch64-macos</code>, <code>Lin 0.22.0-rc.1</code>, <code>lin bench --opt speed --samples 5 --time 200ms .</code>). Release <code>0.1.3</code> preserves these hot-path optimizations while modularizing files &gt; 600 lines and targeting <code>Lin &gt;= 0.22.0</code> GA.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th>0.1.0 Baseline</th>
+                <th>0.1.1+ Optimized</th>
+                <th>Speedup</th>
+                <th>Throughput / Memory</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchSrtpGcmSealUnseal</code></td>
+                <td>1.4 &mu;s</td>
+                <td><strong>1.4 &mu;s</strong></td>
+                <td>1.01x</td>
+                <td><strong>852.7 MB/s</strong>, <code>0 B / 0 allocs</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchSrtpCmHmacSealUnseal</code></td>
+                <td>202.9 &mu;s</td>
+                <td><strong>32.9 &mu;s</strong></td>
+                <td><strong>6.17x</strong></td>
+                <td>35.1 MB/s, <code>0 B / 0 allocs</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchStunBindingIntegrity</code></td>
+                <td>5.5 &mu;s</td>
+                <td><strong>3.8 &mu;s</strong></td>
+                <td><strong>1.45x</strong></td>
+                <td>24.9 MB/s, <code>30 B / 1 alloc</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchSdpOfferAnswer</code></td>
+                <td>33.9 &mu;s</td>
+                <td><strong>16.2 &mu;s</strong></td>
+                <td><strong>2.09x</strong></td>
+                <td>60.8 MB/s, <code>9.2 KB / 70 allocs</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchRsFecRecover</code></td>
+                <td>377.6 &mu;s</td>
+                <td><strong>284.1 &mu;s</strong></td>
+                <td><strong>1.33x</strong></td>
+                <td>55.6 MB/s, <code>48.0 KB / 84 allocs</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>Honest Scope &amp; Limitations:</strong> Unit, protocol, RS-FEC, and native UDP loopback tests pass (<code>9/9</code> documented in <code>README.md</code>, plus 3 batch UDP tests in <code>src/udp_batch_test.lin</code>). External interoperability testing against real WebRTC browsers (Chrome / Firefox / Safari) is still pending. <code>webrtc 0.1.3</code> focuses on server-side <strong>ICE-Lite</strong> + WHIP/WHEP/SFU media; Full ICE P2P NAT traversal, TURN relaying, and RFC 4960/8831 SCTP / DataChannel framing (beyond SDP <code>m=application</code> parsing and <code>DTLS_CT_APPLICATION_DATA</code> record constants) are not yet implemented.
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Deep Dives</div>
+          <h2 id="deepTitle">Stack Comparison &amp; Protocol Walkthrough</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="vs/pion-libdatachannel-str0m/">
+            <div>
+              <h3>webrtc (Lin) vs Pion (Go) vs libdatachannel (C++) vs str0m (Rust)</h3>
+              <p>An honest engineering comparison across 0-FFI pure-Lin portability, Sans-IO design, WHIP/WHEP/SFU readiness, RS-FEC integration, and current browser interop &amp; DataChannel gaps.</p>
+            </div>
+            <span class="link-card-cta">Read Comparison <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="guides/ice-dtls-srtp-datachannel/">
+            <div>
+              <h3>ICE-Lite, DTLS 1.2/1.3, SRTP, RS-FEC &amp; DataChannel Status Guide</h3>
+              <p>End-to-end walkthrough of SDP negotiation, STUN/ICE-Lite verification, DTLS key export, SRTP/SRTCP protection, RTCP NACK/PLI/FIR, RS-FEC recovery, and exact SCTP/DataChannel status in <code>src/</code>.</p>
+            </div>
+            <span class="link-card-cta">Read Guide <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>webrtc &middot; Lin Programming Language</h4>
+          <p>Pure-Lin WebRTC WHIP/WHEP &amp; SFU protocol core (v0.1.3, Apache-2.0). 0 unsafe, 0 FFI, zero external CDNs.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="zh/">简体中文官网</a></li>
+            <li><a href="vs/pion-libdatachannel-str0m/">vs Pion / libdatachannel / str0m</a></li>
+            <li><a href="guides/ice-dtls-srtp-datachannel/">ICE / DTLS / SRTP Guide</a></li>
+            <li><a href="llms.txt">llms.txt (AI Index)</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; Pure-Lin Kit</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; Web Framework</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; Encrypted Archiver</a></li>
+            <li><a href="https://github.com/lin-community/tls" target="_blank" rel="noopener noreferrer">TLS &middot; Pure-Lin TLS 1.3</a></li>
+            <li><a href="https://github.com/lin-community/grpc" target="_blank" rel="noopener noreferrer">GRPC &middot; Pure-Lin gRPC</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Repositories</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/webrtc" target="_blank" rel="noopener noreferrer">lin-community/webrtc</a></li>
+            <li><a href="https://github.com/lin-community/erasure" target="_blank" rel="noopener noreferrer">lin-community/erasure (RS-FEC)</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>webrtc v0.1.3 &middot; Apache-2.0 License &middot; Lin Programming Language</span>
+        <span>Self-hosted Inter Variable font &middot; Zero external CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="index.js" defer></script>
+</body>
+</html>

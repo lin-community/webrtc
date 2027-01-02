@@ -1,0 +1,68 @@
+# webrtc 0.1.3 — LLM Quick Index (Lin Programming Language, Lin >= 0.22.0)
+
+> Pure-Lin WebRTC WHIP/WHEP & SFU protocol core (`lin-community/webrtc`, Apache-2.0): 100% safe pure Lin (`0 unsafe`, `0 FFI`), cross-compiling cleanly across `native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none`.
+> Official Docs: https://lin-community.github.io/webrtc/
+
+## Install (`lin.toml`)
+```toml
+[dependencies]
+webrtc = { pkg = "lin-community/webrtc", version = "^0.1.3" }
+```
+Transitive dependency: `lin-community/erasure` (`>=0.1.0`) for Reed-Solomon media packet FEC.
+
+## Quick Start (Sans-IO `WhipWhepServer`)
+```lin
+import webrtc
+
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, "webrtc.local")
+let addr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
+	bearerToken: "secret-token"
+	iceAddr: addr
+	identity: identity
+	cookieSecret: cookieKey
+	preferredProfile: .AeadAes128Gcm
+	maxSessions: 32
+})
+
+let resp = server.HandleHttp(req)
+// Feed incoming UDP datagrams to server.ProcessUdpPacket(sessionId, pkt, peer)
+```
+
+## Protocol Stack & Real API Surface (`src/`, 17 modules, max 546L)
+- **STUN / ICE-Lite** (`src/stun.lin`, `src/stun_ice.lin` — RFC 5389 / RFC 8445):
+  - `StunAddr`, `StunMessage`, `IsStunPacket`, `EncodeStunMessage`, `ParseStunMessage`, `IceCandidate.HostUdp`, `IceLiteAgent`.
+  - Magic cookie `0x2112A442`, `XOR-MAPPED-ADDRESS` (IPv4/IPv6), `MESSAGE-INTEGRITY` (constant-time HMAC-SHA1), `FINGERPRINT` (CRC-32 XOR `0x5354554E`), `3x` pre-verification anti-amplification budget, `MAX_ICE_PEERS = 64`, 487 Role Conflict.
+- **SDP Offer / Answer** (`src/sdp.lin`, `src/sdp_parse.lin`, `src/sdp_codec.lin` — RFC 4566 / RFC 8829 / RFC 8841):
+  - `ParseSdp`, `SerializeSdp`, `BuildIceLiteAnswer`, `SdpSession`, `SdpMedia`, `SdpDirection`, `SdpSetup`, `SdpAnswerConfig`.
+  - Bounded limits (`MAX_SDP_BYTES = 65536`, `MAX_SDP_LINES = 1024`, `MAX_SDP_MEDIAS = 16`, `MAX_SDP_CODECS = 32`, `MAX_SDP_CANDIDATES = 64`); parses `video`, `audio`, and `application` (`UDP/DTLS/SCTP`) media lines, `BUNDLE`, `rtcp-mux`, `rtpmap`, `fmtp`, `rtcp-fb` (`nack`, `nack pli`, `ccm fir`), `ssrc`, `candidate`.
+- **DTLS 1.2 / 1.3** (`src/dtls.lin`, `src/dtls_record.lin`, `src/dtls_crypto.lin`, `src/dtls_handshake.lin` — RFC 6347 / RFC 9147 / RFC 5764):
+  - `DtlsIdentity.FromSeed`, `DtlsTransport`, `DtlsReplayWindow`, `DtlsFragmentReassembler`, `EncodeDtlsRecord`, `DecodeDtlsRecord`, `ComputeDtlsCookie`, `ExportSrtpKeyingMaterial`.
+  - 13-byte record header, dual-epoch 64-packet anti-replay windows, stateless HMAC-SHA256 `HelloVerifyRequest` cookies, X25519 ECDHE + Ed25519 self-signed cert pinning (`a=fingerprint:sha-256`), `use_srtp` (`0x000E`), `EXTRACTOR-dtls_srtp`, explicit `Zeroize()`.
+- **SRTP / SRTCP** (`src/srtp.lin`, `src/srtp_kdf.lin` — RFC 3711 & RFC 7714):
+  - `SrtpProfile` (`.AeadAes128Gcm` / `0x0007`, 16B key + 12B salt, +16B RTP / +20B SRTCP overhead; `.Aes128CmHmacSha1_80` / `0x0001`, 16B key + 14B salt, +10B RTP / +14B SRTCP overhead).
+  - `SrtpContext.New`, `ProtectRtp`, `ProtectRtpInto`, `UnprotectRtp`, `UnprotectRtpInto`, `ProtectRtcp`, `UnprotectRtcp`, `Zeroize`, `EstimateSrtpIndex` (48-bit ROC wraparound), 64-packet `SrtpReplayWindow`.
+- **RTCP Feedback, RS-FEC & 1-to-N SFU** (`src/rtcp_fec_sfu.lin`, `src/sfu.lin`):
+  - `RtpPacket`, `EncodeRtpPacket`, `DecodeRtpPacket`, `RtcpNack` (PT=205 FMT=1), `RtcpPli` (PT=206 FMT=1), `RtcpFir` (PT=206 FMT=4), `RtpRetransmitBuffer` (power-of-2 ring `[16, 4096]`), `EncodeMediaFecGroup`, `RecoverMediaFecGroup` (`lin-community/erasure`), `SfuRouter` (`AddTrack`, `AddSubscriber`, `IngestPublisherSrtp`, `HandleSubscriberSrtcp`).
+- **Sans-IO WHIP / WHEP & Native Batch UDP** (`src/whip_whep.lin`, `src/udp_batch.lin`):
+  - `WhipWhepServer` (`POST /whip`, `DELETE /whip/<id>`, `POST /whep`, `PATCH /whep/<id>` Trickle ICE + `ETag`/`If-Match`, `DELETE /whep/<id>`), constant-time Bearer auth, RFC 7983 UDP demux (`0..=3` STUN, `20..=63` DTLS, `128..=191` SRTP/SRTCP).
+  - `WebRtcUdpBatchSocket` (`@file:When(BuildTarget.HAS_NET)`): `SendBatch`/`RecvBatch`/`SendToBatch`/`RecvFromBatch` (`sendmmsg`/`recvmmsg`) and UDP GSO/GRO capability hooks.
+
+## Verified Benchmarks (README.md, Apple Silicon `aarch64-macos`, `lin bench --opt speed --samples 5 --time 200ms .`)
+- `BenchSrtpGcmSealUnseal`: `1.4 us` (`852.7 MB/s`, `0 B / 0 allocs`)
+- `BenchSrtpCmHmacSealUnseal`: `32.9 us` (`6.17x` vs 0.1.0, `35.1 MB/s`, `0 B / 0 allocs`)
+- `BenchStunBindingIntegrity`: `3.8 us` (`1.45x` vs 0.1.0, `24.9 MB/s`, `30 B / 1 alloc`)
+- `BenchSdpOfferAnswer`: `16.2 us` (`2.09x` vs 0.1.0, `60.8 MB/s`, `9.2 KB / 70 allocs`)
+- `BenchRsFecRecover`: `284.1 us` (`1.33x` vs 0.1.0, `55.6 MB/s`, `48.0 KB / 84 allocs`)
+
+## Honest Limitations (Verified against `src/`)
+- Unit, protocol, RS-FEC, and native UDP loopback tests pass (`9/9` documented in README, plus 3 batch UDP tests in `src/udp_batch_test.lin`); external interoperability testing against real WebRTC browsers (Chrome / Firefox / Safari) is pending.
+- Implements server-side **ICE-Lite** (RFC 8445), not Full ICE P2P candidate-pair nomination or TURN relaying.
+- **SCTP / DataChannel**: `ParseSdp`/`SerializeSdp` parse `m=application ... UDP/DTLS/SCTP webrtc-datachannel` and `dtls_record.lin` defines `DTLS_CT_APPLICATION_DATA (23)`, but RFC 4960/8831 SCTP framing and RFC 8832 DCEP DataChannel transport are not yet implemented in `0.1.3`.
+
+## Lin Syntax Anti-Hallucination Notes
+- Use `fun` (not `fn`); methods/traits use `def T { ... }` / `def T: Trait { ... }` (not `impl`).
+- Fallible returns use `T ! E`, `.Ok(v)` / `.Err(e)`, and prefix `try expr` (not postfix `?`).
+- Inline struct literals separate fields with `;` or newlines: `RtcpPli{ senderSsrc: 1u32; mediaSsrc: ssrc }`.
+- Loops use `for cond { ... }` / `for x in xs { ... }` (there is no `while` keyword).

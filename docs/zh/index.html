@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>webrtc 0.1.3 · 面向 Lin 编程语言的纯 Lin WebRTC WHIP/WHEP 与 SFU 协议核心</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Programming Language / Lin Lang）的 100% 纯安全 Lin（0 unsafe、0 FFI）WebRTC WHIP/WHEP 与 SFU 协议核心：STUN/ICE-Lite、SDP 协商、DTLS 1.2/1.3、852.7 MB/s SRTP/SRTCP（AES-GCM 与 AES-CM-HMAC-SHA1-80）、RTCP NACK/PLI/FIR 及 RS-FEC 抗丢包恢复。">
+  <link rel="canonical" href="https://lin-community.github.io/webrtc/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/webrtc/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/webrtc/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/webrtc/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="webrtc · Lin 编程语言">
+  <meta property="og:title" content="webrtc 0.1.3 · 面向 Lin 编程语言的纯 Lin WebRTC WHIP/WHEP 与 SFU 核心">
+  <meta property="og:description" content="100% 纯安全 Lin（0 unsafe、0 FFI）WebRTC 核心协议库：STUN/ICE-Lite、SDP、DTLS 1.2/1.3、852.7 MB/s SRTP AES-GCM、RTCP NACK/PLI/FIR 与 RS-FEC。">
+  <meta property="og:url" content="https://lin-community.github.io/webrtc/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/webrtc/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="webrtc 0.1.3 · 纯 Lin WebRTC WHIP/WHEP 与 SFU 核心（Lin Programming Language）">
+  <meta name="twitter:description" content="纯 Lin WebRTC 协议核心：STUN/ICE-Lite、SDP、DTLS 1.2/1.3、SRTP/SRTCP、RTCP NACK/PLI/FIR 与 RS-FEC，零 FFI 跨 5 目标编译。">
+  <meta name="twitter:image" content="https://lin-community.github.io/webrtc/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "webrtc",
+    "alternateName": "webrtc for Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "applicationCategory": "NetworkingApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.3",
+    "codeRepository": "https://github.com/lin-community/webrtc",
+    "url": "https://lin-community.github.io/webrtc/zh/",
+    "description": "面向 Lin 编程语言的纯 Lin WebRTC WHIP/WHEP 与 SFU 核心协议库：STUN/ICE-Lite、SDP、DTLS 1.2/1.3、SRTP/SRTCP、RTCP NACK/PLI/FIR 及 RS-FEC 抗丢包恢复。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/webrtc.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-radio" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4m8.4-8.4a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2m14.2-14.2a10 10 0 0 1 0 14.2"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#inspector">跳至正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/webrtc.svg" width="30" height="30" alt="">
+        <span class="brand-word">webrtc</span>
+        <span class="brand-ver">v0.1.3</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#inspector">管线检视</a>
+        <a href="#stack">协议矩阵</a>
+        <a href="#modules">模块布局</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/pion-libdatachannel-str0m/">竞品对比</a>
+        <a href="../guides/ice-dtls-srtp-datachannel/">协议指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/webrtc" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.1.3 &middot; 0 unsafe &middot; 0 FFI &middot; Sans-IO</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 id="heroTitle">纯 Lin WebRTC WHIP/WHEP 与 SFU 协议核心</h1>
+          <p class="hero-lead">
+            <strong>webrtc</strong> 是面向 <strong>Lin 编程语言（Lin Programming Language）</strong> 的 100% 纯安全实时音视频协议库：涵盖 RFC 5389/8445 STUN 与 ICE-Lite、RFC 4566/8829 SDP 协商、DTLS 1.2/1.3（X25519 + Ed25519 与 <code>EXTRACTOR-dtls_srtp</code>）、零分配 SRTP/SRTCP（AES-GCM 与 AES-CM-HMAC-SHA1-80）、RTCP NACK/PLI/FIR、Reed-Solomon 抗丢包纠删码及 1 对 N SFU 转发器，零警告跨 5 大目标编译。
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#inspector">
+              <svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg>
+              <span>检视媒体管线</span>
+            </a>
+            <a class="btn secondary" href="../guides/ice-dtls-srtp-datachannel/">
+              <span>协议实战指南</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/webrtc">
+              <span>lin add lin-community/webrtc</span>
+              <span class="copied-tag" data-copy-label>复制</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">852.7 MB/s</div>
+              <div class="kpi-lbl">SRTP GCM（0 B / 0 allocs）</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">1.4 &mu;s</div>
+              <div class="kpi-lbl">SRTP GCM 加密+解密</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">0 / 0</div>
+              <div class="kpi-lbl">unsafe 与 C FFI 代码行</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">5 大目标</div>
+              <div class="kpi-lbl">Native / Linux / Win / WASI / JS</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>whip_whep.lin &middot; Sans-IO WHIP/WHEP 会话管理</span>
+            <button class="code-copy" type="button" data-copy="import webrtc
+
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, &quot;webrtc.local&quot;)
+let addr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
+	bearerToken: &quot;secret-token&quot;
+	iceAddr: addr
+	identity: identity
+	cookieSecret: cookieKey
+	preferredProfile: .AeadAes128Gcm
+	maxSessions: 32
+})
+
+let resp = server.HandleHttp(req)
+// 将收到的 UDP 报文传入 RFC 7983 解复用管线
+let out = try server.ProcessUdpPacket(sessionId, pkt, peer)">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span data-copy-label>复制</span>
+            </button>
+          </div>
+          <pre class="code-pre"><code>import webrtc
+
+let identity = webrtc.DtlsIdentity.FromSeed(seedBytes, "webrtc.local")
+let addr = webrtc.StunAddr.NewV4(127u8, 0u8, 0u8, 1u8, 5000u16)
+
+var server = webrtc.WhipWhepServer.New(webrtc.WhipWhepConfig{
+	bearerToken: "secret-token"
+	iceAddr: addr
+	identity: identity
+	cookieSecret: cookieKey
+	preferredProfile: .AeadAes128Gcm
+	maxSessions: 32
+})
+
+let resp = server.HandleHttp(req)
+// 将收到的 UDP 报文传入 RFC 7983 解复用管线
+let out = try server.ProcessUdpPacket(sessionId, pkt, peer)</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="inspector" aria-labelledby="inspTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">交互式协议验证器</div>
+          <h2 id="inspTitle">WebRTC 媒体管线与报文开销 / 保护检视器</h2>
+          <p>切换 <code>webrtc 0.1.3</code> 的真实保护参数，实时查看 RFC 7983 / DTLS / SRTP / SRTCP 精确字节开销、Apple Silicon 实测性能，并生成可直接复制的纯 Lin 代码片段。</p>
+        </div>
+
+        <div class="inspector-grid">
+          <div class="panel">
+            <h3>配置管线参数</h3>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">SRTP 加密套件（RFC 5764 <code>use_srtp</code>）</span>
+              <div class="seg-row" role="group" aria-label="SRTP 套件">
+                <button class="seg-btn active" type="button" data-srtp="gcm">AEAD_AES_128_GCM (0x0007)</button>
+                <button class="seg-btn" type="button" data-srtp="cm">AES_CM_128_HMAC_SHA1_80 (0x0001)</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">DTLS 记录层版本</span>
+              <div class="seg-row" role="group" aria-label="DTLS 版本">
+                <button class="seg-btn active" type="button" data-dtls="1.2">DTLS 1.2 (0xFEFD)</button>
+                <button class="seg-btn" type="button" data-dtls="1.3">DTLS 1.3 (0xFEFC)</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">RTCP 反馈报文类型</span>
+              <div class="seg-row" role="group" aria-label="RTCP 反馈">
+                <button class="seg-btn active" type="button" data-rtcp="nack">NACK (PT=205 FMT=1)</button>
+                <button class="seg-btn" type="button" data-rtcp="pli">PLI (PT=206 FMT=1)</button>
+                <button class="seg-btn" type="button" data-rtcp="fir">FIR (PT=206 FMT=4)</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <span class="ctrl-label">Reed-Solomon 抗丢包冗余（<code>lin-community/erasure</code>）</span>
+              <div class="seg-row" role="group" aria-label="RS-FEC 冗余">
+                <button class="seg-btn" type="button" data-fec="off">关闭</button>
+                <button class="seg-btn" type="button" data-fec="k16m2">k=16, m=2 (11.1%)</button>
+                <button class="seg-btn active" type="button" data-fec="k16m4">k=16, m=4 (20.0%)</button>
+              </div>
+            </div>
+
+            <div class="stage-list" id="pipelineStages" aria-live="polite"></div>
+            <div class="metric-strip" id="pipelineMetrics" aria-live="polite"></div>
+            <div class="posture-badges" id="pipelineBadges" aria-live="polite"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>生成的 Lin 协议管线片段（webrtc 0.1.3）</span>
+              <button class="code-copy" id="copyPipelineCode" type="button" data-copy="">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>复制代码</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code id="pipelineCodeOut"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="stack" aria-labelledby="stackTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">RFC 与协议矩阵</div>
+          <h2 id="stackTitle">六大协议子系统，零 C 工具链依赖</h2>
+          <p>所有编解码器、握手状态机、防重放滑动窗口与密码学变换均使用 100% 内存安全的纯 Lin 实现，附带严格边界检查与显式 <code>Zeroize()</code> 密钥擦除。</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-radio"></use></svg></div>
+            <h3>STUN 与 ICE-Lite</h3>
+            <p>支持 RFC 5389 / RFC 8445 Binding 请求/响应/错误报文（magic cookie <code>0x2112A442</code>）、IPv4/IPv6 <code>XOR-MAPPED-ADDRESS</code>、恒定时间 HMAC-SHA1 <code>MESSAGE-INTEGRITY</code>、CRC-32 <code>FINGERPRINT</code>、验证前 <code>3x</code> 防放大配额、<code>MAX_ICE_PEERS = 64</code> 与 487 角色冲突处理。</p>
+            <div class="card-meta">src/stun.lin &middot; src/stun_ice.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>严格 SDP Offer / Answer</h3>
+            <p>RFC 4566 / 8829 / 8841 <code>ParseSdp</code>、<code>SerializeSdp</code> 与 <code>BuildIceLiteAnswer</code>，支持 <code>video</code>/<code>audio</code>/<code>application</code>、<code>BUNDLE</code>、<code>rtcp-mux</code>、<code>rtpmap</code>、<code>fmtp</code>、<code>rtcp-fb</code>（<code>nack</code> / <code>nack pli</code> / <code>ccm fir</code>）、<code>ssrc</code> 以及 64 KiB / 1024 行防炸弹上限。</p>
+            <div class="card-meta">src/sdp.lin &middot; sdp_parse.lin &middot; sdp_codec.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></div>
+            <h3>DTLS 1.2 / 1.3 与密钥导出</h3>
+            <p>13 字节记录头编解码、双 epoch 64 包 <code>DtlsReplayWindow</code>、有界乱序分片重组器、无状态 HMAC-SHA256 <code>HelloVerifyRequest</code> Cookie、X25519 ECDHE + Ed25519 自签证书指纹固定、RFC 5764 <code>use_srtp</code> 与 <code>EXTRACTOR-dtls_srtp</code>。</p>
+            <div class="card-meta">src/dtls*.lin &middot; 显式 Zeroize()</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>零分配 SRTP / SRTCP</h3>
+            <p>同时支持 RFC 7714 <code>SRTP_AEAD_AES_128_GCM</code> 与 RFC 3711 <code>SRTP_AES128_CM_HMAC_SHA1_80</code>，提供 48 位包索引 / ROC 回绕估算、仅在认证通过后提交的 64 包滑动防重放窗口，以及 <code>ProtectRtpInto</code> / <code>UnprotectRtpInto</code> 零分配热路径。</p>
+            <div class="card-meta">src/srtp.lin &middot; src/srtp_kdf.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></div>
+            <h3>RTCP 反馈、RS-FEC 与 SFU</h3>
+            <p>支持 Generic NACK（PT=205 FMT=1）、PLI（PT=206 FMT=1）、FIR（PT=206 FMT=4）、2 的幂有界重传环 <code>RtpRetransmitBuffer</code>、基于 <code>lin-community/erasure</code> 的 Reed-Solomon 媒体包组纠删码，以及为每个订阅端独立维护 SSRC 与 SRTP 上下文的 1 对 N <code>SfuRouter</code>。</p>
+            <div class="card-meta">src/rtcp_fec_sfu.lin &middot; src/sfu.lin</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>WHIP/WHEP 与原生批量 UDP</h3>
+            <p>Sans-IO <code>WhipWhepServer</code> 完整实现 <code>POST/DELETE /whip</code>、<code>POST/PATCH/DELETE /whep</code>（Trickle ICE + <code>ETag</code>/<code>If-Match</code>）、恒定时间 Bearer 鉴权与 RFC 7983 解复用；原生目标额外提供 <code>WebRtcUdpBatchSocket</code>（<code>sendmmsg</code>/<code>recvmmsg</code> 与 UDP GSO/GRO）。</p>
+            <div class="card-meta">src/whip_whep.lin &middot; src/udp_batch.lin</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="modules" aria-labelledby="modTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">模块化源码布局</div>
+          <h2 id="modTitle">Sans-IO 协议内核 + 目标隔离批量 UDP I/O</h2>
+          <p><code>src/</code> 下全部 17 个非测试模块均控制在 546 行以内；仅 <code>src/udp_batch.lin</code> 通过 <code>@file:When(BuildTarget.HAS_NET)</code> 隔离，使整个 Sans-IO WebRTC 引擎天然兼容 <code>wasm32-wasi</code> 与 <code>js-none</code>。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>源码模块</th>
+                <th>编译目标</th>
+                <th>主要导出类型与函数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>stun.lin</code>、<code>stun_ice.lin</code></td>
+                <td>全部 5 目标</td>
+                <td><code>StunAddr</code>、<code>StunMessage</code>、<code>IsStunPacket</code>、<code>EncodeStunMessage</code>、<code>ParseStunMessage</code>、<code>IceCandidate</code>、<code>IceLiteAgent</code></td>
+              </tr>
+              <tr>
+                <td><code>sdp.lin</code>、<code>sdp_parse.lin</code>、<code>sdp_codec.lin</code></td>
+                <td>全部 5 目标</td>
+                <td><code>SdpSession</code>、<code>SdpMedia</code>、<code>SdpDirection</code>、<code>SdpSetup</code>、<code>ParseSdp</code>、<code>SerializeSdp</code>、<code>BuildIceLiteAnswer</code></td>
+              </tr>
+              <tr>
+                <td><code>dtls.lin</code>、<code>dtls_record.lin</code>、<code>dtls_crypto.lin</code>、<code>dtls_handshake.lin</code></td>
+                <td>全部 5 目标</td>
+                <td><code>DtlsIdentity</code>、<code>DtlsTransport</code>、<code>DtlsReplayWindow</code>、<code>DtlsFragmentReassembler</code>、<code>ComputeDtlsCookie</code>、<code>ExportSrtpKeyingMaterial</code></td>
+              </tr>
+              <tr>
+                <td><code>srtp.lin</code>、<code>srtp_kdf.lin</code></td>
+                <td>全部 5 目标</td>
+                <td><code>SrtpProfile</code>、<code>SrtpContext</code>、<code>ProtectRtpInto</code>、<code>UnprotectRtpInto</code>、<code>ProtectRtcp</code>、<code>UnprotectRtcp</code>、<code>EstimateSrtpIndex</code></td>
+              </tr>
+              <tr>
+                <td><code>rtcp_fec_sfu.lin</code>、<code>sfu.lin</code></td>
+                <td>全部 5 目标</td>
+                <td><code>RtpPacket</code>、<code>RtcpNack</code>、<code>RtcpPli</code>、<code>RtcpFir</code>、<code>RtpRetransmitBuffer</code>、<code>EncodeMediaFecGroup</code>、<code>RecoverMediaFecGroup</code>、<code>SfuRouter</code></td>
+              </tr>
+              <tr>
+                <td><code>whip_whep.lin</code></td>
+                <td>全部 5 目标</td>
+                <td><code>WhipWhepConfig</code>、<code>WhipHttpRequest</code>、<code>WhipHttpResponse</code>、<code>WhipWhepServer</code>、<code>UdpDemuxResult</code></td>
+              </tr>
+              <tr>
+                <td><code>udp_batch.lin</code></td>
+                <td><code>HAS_NET</code>（原生）</td>
+                <td><code>WebRtcUdpBatchConfig</code>、<code>WebRtcUdpBatchSocket</code>（<code>SendBatch</code>/<code>RecvBatch</code>、<code>SetUdpGsoSegmentSize</code>、<code>SetUdpGro</code>）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">README 实测基准</div>
+          <h2 id="benchTitle">吞吐与零分配热路径数据</h2>
+          <p>实测环境：Apple Silicon（<code>aarch64-macos</code>，<code>Lin 0.22.0-rc.1</code>，<code>lin bench --opt speed --samples 5 --time 200ms .</code>）。<code>0.1.3</code> 版本保留上述热路径优化，并完成超 600 行文件模块化拆分与 <code>Lin &gt;= 0.22.0</code> GA 适配。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准测试项</th>
+                <th>0.1.0 基线</th>
+                <th>0.1.1+ 优化后</th>
+                <th>提速倍率</th>
+                <th>吞吐 / 内存分配</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchSrtpGcmSealUnseal</code></td>
+                <td>1.4 &mu;s</td>
+                <td><strong>1.4 &mu;s</strong></td>
+                <td>1.01x</td>
+                <td><strong>852.7 MB/s</strong>，<code>0 B / 0 allocs</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchSrtpCmHmacSealUnseal</code></td>
+                <td>202.9 &mu;s</td>
+                <td><strong>32.9 &mu;s</strong></td>
+                <td><strong>6.17x</strong></td>
+                <td>35.1 MB/s，<code>0 B / 0 allocs</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchStunBindingIntegrity</code></td>
+                <td>5.5 &mu;s</td>
+                <td><strong>3.8 &mu;s</strong></td>
+                <td><strong>1.45x</strong></td>
+                <td>24.9 MB/s，<code>30 B / 1 alloc</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchSdpOfferAnswer</code></td>
+                <td>33.9 &mu;s</td>
+                <td><strong>16.2 &mu;s</strong></td>
+                <td><strong>2.09x</strong></td>
+                <td>60.8 MB/s，<code>9.2 KB / 70 allocs</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchRsFecRecover</code></td>
+                <td>377.6 &mu;s</td>
+                <td><strong>284.1 &mu;s</strong></td>
+                <td><strong>1.33x</strong></td>
+                <td>55.6 MB/s，<code>48.0 KB / 84 allocs</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>当前边界与诚实说明：</strong>单元测试、协议向量、RS-FEC 与原生 UDP 回环测试全部通过（<code>README.md</code> 记录 <code>9/9</code>，加上 <code>src/udp_batch_test.lin</code> 中的 3 项批量 UDP 测试共 12 项 <code>@Test</code>）；与外部真实浏览器（Chrome / Firefox / Safari）的互通测试尚待开展。<code>0.1.3</code> 专注服务端 <strong>ICE-Lite</strong> + WHIP/WHEP/SFU 媒体管线，暂未实现 Full ICE P2P 打洞、TURN 中继及 RFC 4960/8831 SCTP / DataChannel 协议栈（当前仅支持 SDP <code>m=application</code> 解析与 <code>DTLS_CT_APPLICATION_DATA</code> 记录类型常量）。
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">深度文档</div>
+          <h2 id="deepTitle">竞品架构对比与协议实战指南</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="../vs/pion-libdatachannel-str0m/">
+            <div>
+              <h3>webrtc (Lin) vs Pion (Go) vs libdatachannel (C++) vs str0m (Rust)</h3>
+              <p>从 0-FFI 纯 Lin 可移植性、Sans-IO 状态机设计、WHIP/WHEP 与 SFU 定位、RS-FEC 集成，以及浏览器互通与 DataChannel 现状进行坦诚对比。</p>
+            </div>
+            <span class="link-card-cta">阅读英文对比页 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="../guides/ice-dtls-srtp-datachannel/">
+            <div>
+              <h3>ICE-Lite、DTLS 1.2/1.3、SRTP、RS-FEC 与 DataChannel 现状指南</h3>
+              <p>逐步拆解 SDP 协商、STUN/ICE-Lite 连通性校验、DTLS 密钥导出、SRTP/SRTCP 加密、RTCP NACK/PLI/FIR、RS-FEC 恢复与 <code>src/</code> 中 SCTP/DataChannel 真实状态。</p>
+            </div>
+            <span class="link-card-cta">阅读实战指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>webrtc &middot; Lin 编程语言</h4>
+          <p>纯 Lin WebRTC WHIP/WHEP 与 SFU 核心协议库（v0.1.3，Apache-2.0）。零 unsafe、零 FFI、零外部 CDN。</p>
+        </div>
+        <div class="footer-col">
+          <h4>站点导航</h4>
+          <ul>
+            <li><a href="../">English Site</a></li>
+            <li><a href="../vs/pion-libdatachannel-str0m/">对比 Pion / libdatachannel / str0m</a></li>
+            <li><a href="../guides/ice-dtls-srtp-datachannel/">ICE / DTLS / SRTP 实战指南</a></li>
+            <li><a href="../llms.txt">llms.txt（AI 索引）</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; 纯 Lin 全栈套件</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; Web 框架</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; 加密归档工具</a></li>
+            <li><a href="https://github.com/lin-community/tls" target="_blank" rel="noopener noreferrer">TLS &middot; 纯 Lin TLS 1.3</a></li>
+            <li><a href="https://github.com/lin-community/grpc" target="_blank" rel="noopener noreferrer">GRPC &middot; 纯 Lin gRPC</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>开源仓库</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/webrtc" target="_blank" rel="noopener noreferrer">lin-community/webrtc</a></li>
+            <li><a href="https://github.com/lin-community/erasure" target="_blank" rel="noopener noreferrer">lin-community/erasure (RS-FEC)</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>webrtc v0.1.3 &middot; Apache-2.0 许可证 &middot; Lin Programming Language</span>
+        <span>自托管 Inter Variable 字体 &middot; 零外部 CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js" defer></script>
+</body>
+</html>
