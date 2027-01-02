@@ -61,6 +61,9 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed -v .
+
       - name: Run tests with race detector
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
@@ -154,11 +157,6 @@ jobs:
           python3 - <<'PY'
           import pathlib, sys
           ALLOWLIST = {
-              "src/dtls.lin": 1419,
-              "src/rtcp_fec_sfu.lin": 648,
-              "src/sdp.lin": 938,
-              "src/srtp.lin": 643,
-              "src/stun_ice.lin": 835,
               "src/webrtc_test.lin": 1474,
           }
           bad = []

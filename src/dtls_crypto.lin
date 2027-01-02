@@ -1,0 +1,227 @@
+//! DTLS Ed25519 self-signed identity, stateless HMAC-SHA256 `HelloVerifyRequest`
+//! cookies, HKDF-SHA256 traffic key derivation, and AEAD nonce/AAD helpers.
+
+import std.crypto
+
+// --- Ed25519 Identity & Self-Signed Certificate Fingerprint ---
+
+/// Local DTLS Ed25519 identity and DER-structured certificate blob whose SHA-256 matches SDP.
+pub struct DtlsIdentity {
+	pub seed: Array[U8, 32]
+	pub publicKey: Array[U8, 32]
+	pub certDer: List[U8]
+	pub fingerprintBytes: Array[U8, 32]
+	pub fingerprintSha256: String
+}
+
+def DtlsIdentity {
+	/// Derives an Ed25519 DTLS identity from a 32-byte seed and common name.
+	pub fun FromSeed(seed: Array[U8, 32], commonName: String) -> DtlsIdentity {
+		let pubKey = crypto.Ed25519PublicKey(seed)
+		// Construct deterministic self-contained DER-like certificate envelope carrying
+		// version, subject CN, Ed25519 OID (1.3.101.112), public key, and self-signature.
+		let tbs = List[U8].WithCapacity(96 + commonName.Len())
+		// Tag 0x30 (SEQUENCE), version v3 marker, Ed25519 OID bytes [0x06, 0x03, 0x2B, 0x65, 0x70]
+		tbs.Push(0x30u8)
+		tbs.Push(0x03u8)
+		tbs.Push(0x06u8)
+		tbs.Push(0x03u8)
+		tbs.Push(0x2Bu8)
+		tbs.Push(0x65u8)
+		tbs.Push(0x70u8)
+		PushU16Be(tbs, commonName.Bytes().Len() as U16)
+		tbs.AppendSlice(commonName.Bytes())
+		tbs.AppendSlice(pubKey.AsSlice())
+		let selfSig = crypto.Ed25519SignWithPublicKey(seed, pubKey, tbs.AsSlice())
+
+		let cert = List[U8].WithCapacity(4 + tbs.Len() + 64)
+		cert.Push(0x30u8)
+		cert.Push(0x82u8)
+		PushU16Be(cert, (tbs.Len() + 64) as U16)
+		cert.AppendSlice(tbs.AsSlice())
+		cert.AppendSlice(selfSig.AsSlice())
+
+		let fpBytes = crypto.Sha256(cert.AsSlice())
+		let fpStr = FormatSha256Fingerprint(fpBytes)
+		DtlsIdentity{
+			seed: seed
+			publicKey: pubKey
+			certDer: cert
+			fingerprintBytes: fpBytes
+			fingerprintSha256: fpStr
+		}
+	}
+
+	/// Securely clears the Ed25519 private seed.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.seed.AsSlice())
+	}
+}
+
+/// Extracts and self-verifies the Ed25519 public key from a `DtlsIdentity` certificate blob.
+fun ParseAndVerifyCertPubKey(certDer: Slice[U8]) -> Array[U8, 32] ! WebRtcError {
+	if certDer.Len() < 4 + 9 + 32 + 64 {
+		return .Err(NewWebRtcError(.InvalidInput, "dtls: certificate blob too short"))
+	}
+	if certDer[0] != 0x30u8 || certDer[1] != 0x82u8 {
+		return .Err(NewWebRtcError(.InvalidInput, "dtls: invalid certificate DER envelope"))
+	}
+	let innerLen = ReadU16Be(certDer, 2) as I64
+	if 4 + innerLen != certDer.Len() || innerLen < 9 + 32 + 64 {
+		return .Err(NewWebRtcError(.InvalidInput, "dtls: certificate length mismatch"))
+	}
+	let tbsEnd = certDer.Len() - 64
+	let tbs = certDer[4..tbsEnd]
+	let cnLen = ReadU16Be(tbs, 7) as I64
+	if 9 + cnLen + 32 != tbs.Len() {
+		return .Err(NewWebRtcError(.InvalidInput, "dtls: malformed certificate TBS layout"))
+	}
+	let pkStart = 9 + cnLen
+	var pk: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		pk[i] = tbs[pkStart + i]
+		i += 1
+	}
+	var sig: Array[U8, 64] = Array.Zero()
+	i = 0
+	for i < 64 {
+		sig[i] = certDer[tbsEnd + i]
+		i += 1
+	}
+	if !crypto.Ed25519Verify(pk, tbs, sig) {
+		return .Err(NewWebRtcError(.AuthFailed, "dtls: invalid certificate self-signature"))
+	}
+	.Ok(pk)
+}
+
+// --- Stateless HelloVerifyRequest Cookie (RFC 6347 §4.2.1) ---
+
+/// Computes a stateless 32-byte HMAC-SHA256 DTLS cookie bound to `peerTag` and `clientRandom`.
+pub fun ComputeDtlsCookie(secret: Slice[U8], peerTag: Slice[U8], clientRandom: Slice[U8]) -> Array[U8, 32] {
+	let input = List[U8].WithCapacity(16 + peerTag.Len() + clientRandom.Len())
+	input.AppendSlice("dtls-cookie-v1:".Bytes())
+	input.AppendSlice(peerTag)
+	input.Push(0xFFu8)
+	input.AppendSlice(clientRandom)
+	crypto.HmacSha256(secret, input.AsSlice())
+}
+
+// --- DTLS Traffic Key Derivation & AEAD Helpers ---
+
+struct DtlsDerivedKeys {
+	masterSecret: Array[U8, 32]
+	clientWriteKey: Array[U8, 16]
+	serverWriteKey: Array[U8, 16]
+	clientWriteIv: Array[U8, 12]
+	serverWriteIv: Array[U8, 12]
+}
+
+fun DeriveDtlsKeys(
+	sharedSecret: Array[U8, 32],
+	clientRandom: Array[U8, 32],
+	serverRandom: Array[U8, 32],
+	transcriptHash: Array[U8, 32],
+) -> DtlsDerivedKeys ! WebRtcError {
+	let salt = List[U8].WithCapacity(64)
+	salt.AppendSlice(clientRandom.AsSlice())
+	salt.AppendSlice(serverRandom.AsSlice())
+	let prk = crypto.HkdfExtractSha256(salt.AsSlice(), sharedSecret.AsSlice())
+
+	let msInfo = List[U8].WithCapacity(48)
+	msInfo.AppendSlice("dtls-master-v1".Bytes())
+	msInfo.AppendSlice(transcriptHash.AsSlice())
+	let msList = match crypto.HkdfExpandSha256(prk.AsSlice(), msInfo.AsSlice(), 32) {
+		.Ok(v) => v
+		.Err(_) => return .Err(NewWebRtcError(.CryptoFailed, "dtls: master secret HKDF failed"))
+	}
+	var masterSecret: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		masterSecret[i] = msList[i]
+		i += 1
+	}
+
+	let kbInfo = List[U8].WithCapacity(80)
+	kbInfo.AppendSlice("dtls-key-block".Bytes())
+	kbInfo.AppendSlice(clientRandom.AsSlice())
+	kbInfo.AppendSlice(serverRandom.AsSlice())
+	let kb = match crypto.HkdfExpandSha256(masterSecret.AsSlice(), kbInfo.AsSlice(), 56) {
+		.Ok(v) => v
+		.Err(_) => return .Err(NewWebRtcError(.CryptoFailed, "dtls: key block HKDF failed"))
+	}
+	var cKey: Array[U8, 16] = Array.Zero()
+	var sKey: Array[U8, 16] = Array.Zero()
+	var cIv: Array[U8, 12] = Array.Zero()
+	var sIv: Array[U8, 12] = Array.Zero()
+	i = 0
+	for i < 16 {
+		cKey[i] = kb[i]
+		sKey[i] = kb[16 + i]
+		i += 1
+	}
+	i = 0
+	for i < 12 {
+		cIv[i] = kb[32 + i]
+		sIv[i] = kb[44 + i]
+		i += 1
+	}
+	.Ok(DtlsDerivedKeys{
+		masterSecret: masterSecret
+		clientWriteKey: cKey
+		serverWriteKey: sKey
+		clientWriteIv: cIv
+		serverWriteIv: sIv
+	})
+}
+
+@Inline
+fun ComputeDtlsNonce(baseIv: Array[U8, 12], epoch: U16, seq: U64) -> Array[U8, 12] {
+	var nonce = baseIv
+	nonce[4] ^= ((epoch >> 8u16) & 0xFFu16) as U8
+	nonce[5] ^= (epoch & 0xFFu16) as U8
+	nonce[6] ^= ((seq >> 40u64) & 0xFFu64) as U8
+	nonce[7] ^= ((seq >> 32u64) & 0xFFu64) as U8
+	nonce[8] ^= ((seq >> 24u64) & 0xFFu64) as U8
+	nonce[9] ^= ((seq >> 16u64) & 0xFFu64) as U8
+	nonce[10] ^= ((seq >> 8u64) & 0xFFu64) as U8
+	nonce[11] ^= (seq & 0xFFu64) as U8
+	nonce
+}
+
+@Inline
+fun BuildDtlsAad(contentType: U8, version: U16, epoch: U16, seq: U64, plainLen: I64) -> Array[U8, 13] {
+	var aad: Array[U8, 13] = Array.Zero()
+	aad[0] = ((epoch >> 8u16) & 0xFFu16) as U8
+	aad[1] = (epoch & 0xFFu16) as U8
+	aad[2] = ((seq >> 40u64) & 0xFFu64) as U8
+	aad[3] = ((seq >> 32u64) & 0xFFu64) as U8
+	aad[4] = ((seq >> 24u64) & 0xFFu64) as U8
+	aad[5] = ((seq >> 16u64) & 0xFFu64) as U8
+	aad[6] = ((seq >> 8u64) & 0xFFu64) as U8
+	aad[7] = (seq & 0xFFu64) as U8
+	aad[8] = contentType
+	aad[9] = ((version >> 8u16) & 0xFFu16) as U8
+	aad[10] = (version & 0xFFu16) as U8
+	aad[11] = ((plainLen >> 8) & 0xFF) as U8
+	aad[12] = (plainLen & 0xFF) as U8
+	aad
+}
+
+fun ComputeFinishedVerifyData(
+	masterSecret: Array[U8, 32],
+	label: String,
+	transcriptHash: Array[U8, 32],
+) -> Array[U8, 12] {
+	let data = List[U8].WithCapacity(label.Len() + 32)
+	data.AppendSlice(label.Bytes())
+	data.AppendSlice(transcriptHash.AsSlice())
+	let mac = crypto.HmacSha256(masterSecret.AsSlice(), data.AsSlice())
+	var out: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 12 {
+		out[i] = mac[i]
+		i += 1
+	}
+	out
+}

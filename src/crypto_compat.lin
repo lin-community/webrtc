@@ -15,12 +15,6 @@ const SHA1_INIT_STATE: Array[U32, 5] = [
 	0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32,
 ]
 
-@Inline
-@NoGC
-fun Rotl32(x: U32, k: U32) -> U32 {
-	(x << k) | (x >> (32u32 - k))
-}
-
 @NoGC
 fun Sha1CompressSlice(var state: Array[U32, 5], block: Slice[U8]) {
 	if block.Len() < 64 {
@@ -46,7 +40,8 @@ fun Sha1CompressSlice(var state: Array[U32, 5], block: Slice[U8]) {
 
 	var i: I64 = 16
 	for i < 80 {
-		w[i] = Rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u32)
+		let t = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+		w[i] = (t << 1u32) | (t >> 31u32)
 		i += 1
 	}
 
@@ -56,61 +51,61 @@ fun Sha1CompressSlice(var state: Array[U32, 5], block: Slice[U8]) {
 	var d = state[3]
 	var e = state[4]
 
-	// Phase 1: rounds 0..20 (unrolled x5 to eliminate register rotation copies)
+	// Phase 1: rounds 0..20 (unrolled x5)
 	i = 0
 	for i < 20 {
-		e = Rotl32(a, 5u32) + ((b & c) | (~b & d)) + e + 0x5A827999u32 + w[i]
-		b = Rotl32(b, 30u32)
-		d = Rotl32(e, 5u32) + ((a & b) | (~a & c)) + d + 0x5A827999u32 + w[i + 1]
-		a = Rotl32(a, 30u32)
-		c = Rotl32(d, 5u32) + ((e & a) | (~e & b)) + c + 0x5A827999u32 + w[i + 2]
-		e = Rotl32(e, 30u32)
-		b = Rotl32(c, 5u32) + ((d & e) | (~d & a)) + b + 0x5A827999u32 + w[i + 3]
-		d = Rotl32(d, 30u32)
-		a = Rotl32(b, 5u32) + ((c & d) | (~c & e)) + a + 0x5A827999u32 + w[i + 4]
-		c = Rotl32(c, 30u32)
+		e = ((a << 5u32) | (a >> 27u32)) + (d ^ (b & (c ^ d))) + e + 0x5A827999u32 + w[i]
+		b = (b << 30u32) | (b >> 2u32)
+		d = ((e << 5u32) | (e >> 27u32)) + (c ^ (a & (b ^ c))) + d + 0x5A827999u32 + w[i + 1]
+		a = (a << 30u32) | (a >> 2u32)
+		c = ((d << 5u32) | (d >> 27u32)) + (b ^ (e & (a ^ b))) + c + 0x5A827999u32 + w[i + 2]
+		e = (e << 30u32) | (e >> 2u32)
+		b = ((c << 5u32) | (c >> 27u32)) + (a ^ (d & (e ^ a))) + b + 0x5A827999u32 + w[i + 3]
+		d = (d << 30u32) | (d >> 2u32)
+		a = ((b << 5u32) | (b >> 27u32)) + (e ^ (c & (d ^ e))) + a + 0x5A827999u32 + w[i + 4]
+		c = (c << 30u32) | (c >> 2u32)
 		i += 5
 	}
 	// Phase 2: rounds 20..40
 	for i < 40 {
-		e = Rotl32(a, 5u32) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + w[i]
-		b = Rotl32(b, 30u32)
-		d = Rotl32(e, 5u32) + (a ^ b ^ c) + d + 0x6ED9EBA1u32 + w[i + 1]
-		a = Rotl32(a, 30u32)
-		c = Rotl32(d, 5u32) + (e ^ a ^ b) + c + 0x6ED9EBA1u32 + w[i + 2]
-		e = Rotl32(e, 30u32)
-		b = Rotl32(c, 5u32) + (d ^ e ^ a) + b + 0x6ED9EBA1u32 + w[i + 3]
-		d = Rotl32(d, 30u32)
-		a = Rotl32(b, 5u32) + (c ^ d ^ e) + a + 0x6ED9EBA1u32 + w[i + 4]
-		c = Rotl32(c, 30u32)
+		e = ((a << 5u32) | (a >> 27u32)) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + w[i]
+		b = (b << 30u32) | (b >> 2u32)
+		d = ((e << 5u32) | (e >> 27u32)) + (a ^ b ^ c) + d + 0x6ED9EBA1u32 + w[i + 1]
+		a = (a << 30u32) | (a >> 2u32)
+		c = ((d << 5u32) | (d >> 27u32)) + (e ^ a ^ b) + c + 0x6ED9EBA1u32 + w[i + 2]
+		e = (e << 30u32) | (e >> 2u32)
+		b = ((c << 5u32) | (c >> 27u32)) + (d ^ e ^ a) + b + 0x6ED9EBA1u32 + w[i + 3]
+		d = (d << 30u32) | (d >> 2u32)
+		a = ((b << 5u32) | (b >> 27u32)) + (c ^ d ^ e) + a + 0x6ED9EBA1u32 + w[i + 4]
+		c = (c << 30u32) | (c >> 2u32)
 		i += 5
 	}
 	// Phase 3: rounds 40..60
 	for i < 60 {
-		e = Rotl32(a, 5u32) + ((b & c) | (b & d) | (c & d)) + e + 0x8F1BBCDCu32 + w[i]
-		b = Rotl32(b, 30u32)
-		d = Rotl32(e, 5u32) + ((a & b) | (a & c) | (b & c)) + d + 0x8F1BBCDCu32 + w[i + 1]
-		a = Rotl32(a, 30u32)
-		c = Rotl32(d, 5u32) + ((e & a) | (e & b) | (a & b)) + c + 0x8F1BBCDCu32 + w[i + 2]
-		e = Rotl32(e, 30u32)
-		b = Rotl32(c, 5u32) + ((d & e) | (d & a) | (e & a)) + b + 0x8F1BBCDCu32 + w[i + 3]
-		d = Rotl32(d, 30u32)
-		a = Rotl32(b, 5u32) + ((c & d) | (c & e) | (d & e)) + a + 0x8F1BBCDCu32 + w[i + 4]
-		c = Rotl32(c, 30u32)
+		e = ((a << 5u32) | (a >> 27u32)) + ((b & c) | (d & (b | c))) + e + 0x8F1BBCDCu32 + w[i]
+		b = (b << 30u32) | (b >> 2u32)
+		d = ((e << 5u32) | (e >> 27u32)) + ((a & b) | (c & (a | b))) + d + 0x8F1BBCDCu32 + w[i + 1]
+		a = (a << 30u32) | (a >> 2u32)
+		c = ((d << 5u32) | (d >> 27u32)) + ((e & a) | (b & (e | a))) + c + 0x8F1BBCDCu32 + w[i + 2]
+		e = (e << 30u32) | (e >> 2u32)
+		b = ((c << 5u32) | (c >> 27u32)) + ((d & e) | (a & (d | e))) + b + 0x8F1BBCDCu32 + w[i + 3]
+		d = (d << 30u32) | (d >> 2u32)
+		a = ((b << 5u32) | (b >> 27u32)) + ((c & d) | (e & (c | d))) + a + 0x8F1BBCDCu32 + w[i + 4]
+		c = (c << 30u32) | (c >> 2u32)
 		i += 5
 	}
 	// Phase 4: rounds 60..80
 	for i < 80 {
-		e = Rotl32(a, 5u32) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + w[i]
-		b = Rotl32(b, 30u32)
-		d = Rotl32(e, 5u32) + (a ^ b ^ c) + d + 0xCA62C1D6u32 + w[i + 1]
-		a = Rotl32(a, 30u32)
-		c = Rotl32(d, 5u32) + (e ^ a ^ b) + c + 0xCA62C1D6u32 + w[i + 2]
-		e = Rotl32(e, 30u32)
-		b = Rotl32(c, 5u32) + (d ^ e ^ a) + b + 0xCA62C1D6u32 + w[i + 3]
-		d = Rotl32(d, 30u32)
-		a = Rotl32(b, 5u32) + (c ^ d ^ e) + a + 0xCA62C1D6u32 + w[i + 4]
-		c = Rotl32(c, 30u32)
+		e = ((a << 5u32) | (a >> 27u32)) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + w[i]
+		b = (b << 30u32) | (b >> 2u32)
+		d = ((e << 5u32) | (e >> 27u32)) + (a ^ b ^ c) + d + 0xCA62C1D6u32 + w[i + 1]
+		a = (a << 30u32) | (a >> 2u32)
+		c = ((d << 5u32) | (d >> 27u32)) + (e ^ a ^ b) + c + 0xCA62C1D6u32 + w[i + 2]
+		e = (e << 30u32) | (e >> 2u32)
+		b = ((c << 5u32) | (c >> 27u32)) + (d ^ e ^ a) + b + 0xCA62C1D6u32 + w[i + 3]
+		d = (d << 30u32) | (d >> 2u32)
+		a = ((b << 5u32) | (b >> 27u32)) + (c ^ d ^ e) + a + 0xCA62C1D6u32 + w[i + 4]
+		c = (c << 30u32) | (c >> 2u32)
 		i += 5
 	}
 
@@ -119,6 +114,26 @@ fun Sha1CompressSlice(var state: Array[U32, 5], block: Slice[U8]) {
 	state[2] = state[2] + c
 	state[3] = state[3] + d
 	state[4] = state[4] + e
+}
+
+@Inline
+@NoGC
+fun Sha1WordsToBytes(state: Array[U32, 5]) -> Array[U8, 20] {
+	let s0 = state[0]
+	let s1 = state[1]
+	let s2 = state[2]
+	let s3 = state[3]
+	let s4 = state[4]
+	[
+		((s0 >> 24u32) & 0xFFu32) as U8, ((s0 >> 16u32) & 0xFFu32) as U8,
+		((s0 >> 8u32) & 0xFFu32) as U8, (s0 & 0xFFu32) as U8, ((s1 >> 24u32) & 0xFFu32) as U8,
+		((s1 >> 16u32) & 0xFFu32) as U8, ((s1 >> 8u32) & 0xFFu32) as U8, (s1 & 0xFFu32) as U8,
+		((s2 >> 24u32) & 0xFFu32) as U8, ((s2 >> 16u32) & 0xFFu32) as U8,
+		((s2 >> 8u32) & 0xFFu32) as U8, (s2 & 0xFFu32) as U8, ((s3 >> 24u32) & 0xFFu32) as U8,
+		((s3 >> 16u32) & 0xFFu32) as U8, ((s3 >> 8u32) & 0xFFu32) as U8, (s3 & 0xFFu32) as U8,
+		((s4 >> 24u32) & 0xFFu32) as U8, ((s4 >> 16u32) & 0xFFu32) as U8,
+		((s4 >> 8u32) & 0xFFu32) as U8, (s4 & 0xFFu32) as U8,
+	]
 }
 
 /// Zero-allocation incremental FIPS 180-4 SHA-1 hasher.
@@ -215,19 +230,7 @@ def Sha1Hasher {
 		self.buf[62] = ((bitLen >> 8u64) & 0xFFu64) as U8
 		self.buf[63] = (bitLen & 0xFFu64) as U8
 		Sha1CompressSlice(var self.state, self.buf.AsSlice())
-
-		var out: Array[U8, 20] = Array.Zero()
-		var wIdx: I64 = 0
-		for wIdx < 5 {
-			let w = self.state[wIdx]
-			let base = wIdx << 2
-			out[base] = ((w >> 24u32) & 0xFFu32) as U8
-			out[base + 1] = ((w >> 16u32) & 0xFFu32) as U8
-			out[base + 2] = ((w >> 8u32) & 0xFFu32) as U8
-			out[base + 3] = (w & 0xFFu32) as U8
-			wIdx += 1
-		}
-		out
+		Sha1WordsToBytes(self.state)
 	}
 }
 
@@ -283,9 +286,18 @@ def HmacSha1Key {
 			inner.Update(part2)
 		}
 		let innerHash = inner.Finish()
-		var outer = Sha1Hasher.FromMidstate(self.opadState, 64u64)
-		outer.Update(innerHash.AsSlice())
-		outer.Finish()
+		var outerBlock: Array[U8, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < 20 {
+			outerBlock[i] = innerHash[i]
+			i += 1
+		}
+		outerBlock[20] = 0x80u8
+		outerBlock[62] = 0x02u8
+		outerBlock[63] = 0xA0u8
+		var outState = self.opadState
+		Sha1CompressSlice(var outState, outerBlock.AsSlice())
+		Sha1WordsToBytes(outState)
 	}
 
 	@NoGC
@@ -334,15 +346,33 @@ pub fun HmacSha1Two(key: Slice[U8], part1: Slice[U8], part2: Slice[U8]) -> Array
 fun HmacSha1Three(key: Slice[U8], part1: Slice[U8], part2: Slice[U8], part3: Slice[U8]) -> Array[U8, 20] {
 	var k = HmacSha1Key.New(key)
 	var inner = Sha1Hasher.FromMidstate(k.ipadState, 64u64)
-	inner.Update(part1)
-	inner.Update(part2)
-	inner.Update(part3)
+	if part1.Len() == 2 && part2.Len() == 2 {
+		inner.buf[0] = part1[0]
+		inner.buf[1] = part1[1]
+		inner.buf[2] = part2[0]
+		inner.buf[3] = part2[1]
+		inner.bufLen = 4
+		inner.totalBytes = 68u64
+		inner.Update(part3)
+	} else {
+		inner.Update(part1)
+		inner.Update(part2)
+		inner.Update(part3)
+	}
 	let innerHash = inner.Finish()
-	var outer = Sha1Hasher.FromMidstate(k.opadState, 64u64)
-	outer.Update(innerHash.AsSlice())
-	let res = outer.Finish()
+	var outerBlock: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < 20 {
+		outerBlock[i] = innerHash[i]
+		i += 1
+	}
+	outerBlock[20] = 0x80u8
+	outerBlock[62] = 0x02u8
+	outerBlock[63] = 0xA0u8
+	var outState = k.opadState
+	Sha1CompressSlice(var outState, outerBlock.AsSlice())
 	k.Zeroize()
-	res
+	Sha1WordsToBytes(outState)
 }
 
 // --- FIPS 197 AES-128 Block & CTR Mode (RFC 3711 SRTP AES-CM) ---
@@ -350,7 +380,6 @@ fun HmacSha1Three(key: Slice[U8], part1: Slice[U8], part2: Slice[U8], part3: Sli
 
 /// Expanded FIPS 197 AES-128 key schedule for RFC 3711 AES-CM encryption and key derivation.
 pub struct Aes128Key {
-	rk: Array[U8, 176] = Array.Zero()
 	cipher: ?crypto.AesCipher = .None
 }
 
@@ -361,7 +390,7 @@ def Aes128Key {
 			return .Err(NewWebRtcError(.CryptoFailed, "webrtc: AES-128 key must be 16 bytes"))
 		}
 		match crypto.AesCipher.New128(key) {
-			.Ok(c) => .Ok(Aes128Key{ rk: Array.Zero(); cipher: .Some(c) })
+			.Ok(c) => .Ok(Aes128Key{ cipher: .Some(c) })
 			.Err(_) => .Err(NewWebRtcError(.CryptoFailed, "webrtc: AES-128 key expansion failed"))
 		}
 	}
@@ -384,8 +413,11 @@ def Aes128Key {
 			.Some(cipher) => cipher
 			.None => return
 		}
-		var ctr = iv
 		let n = src.Len()
+		if dst.Len() < n {
+			return
+		}
+		var ctr = iv
 		var off: I64 = 0
 		for off + 16 <= n {
 			let s = c.EncryptBlock(ctr)
@@ -434,7 +466,6 @@ def Aes128Key {
 	/// Securely scrubs expanded round keys.
 	@NoGC
 	pub fun Zeroize(var self) {
-		crypto.Zeroize(self.rk.AsSlice())
 		match self.cipher {
 			.Some(c) => {
 				var mutC = c

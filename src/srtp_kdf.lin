@@ -1,0 +1,240 @@
+//! RFC 3711 / RFC 7714 SRTP protection profiles, key derivation (KDF),
+//! 48-bit ROC packet index estimation, 64-packet sliding anti-replay window,
+//! RTP header length computation, and IV builders.
+
+/// SRTP protection profile selector.
+pub enum SrtpProfile {
+	Aes128CmHmacSha1_80
+	AeadAes128Gcm
+}
+
+def SrtpProfile {
+	pub fun FromDtlsId(id: U16) -> SrtpProfile ! WebRtcError {
+		if id == SRTP_PROFILE_AEAD_AES_128_GCM {
+			return .Ok(.AeadAes128Gcm)
+		}
+		if id == SRTP_PROFILE_AES128_CM_HMAC_SHA1_80 {
+			return .Ok(.Aes128CmHmacSha1_80)
+		}
+		.Err(NewWebRtcError(.UnsupportedProfile, "srtp: unsupported DTLS use_srtp profile ID"))
+	}
+
+	pub fun ToDtlsId(self) -> U16 {
+		match self {
+			.AeadAes128Gcm => SRTP_PROFILE_AEAD_AES_128_GCM
+			.Aes128CmHmacSha1_80 => SRTP_PROFILE_AES128_CM_HMAC_SHA1_80
+		}
+	}
+
+	pub fun SaltLen(self) -> I64 {
+		match self {
+			.AeadAes128Gcm => 12
+			.Aes128CmHmacSha1_80 => 14
+		}
+	}
+}
+
+/// RFC 3711 §4.3.1 key derivation labels.
+const SRTP_LABEL_RTP_ENC: U8 = 0x00u8
+const SRTP_LABEL_RTP_AUTH: U8 = 0x01u8
+const SRTP_LABEL_RTP_SALT: U8 = 0x02u8
+const SRTP_LABEL_RTCP_ENC: U8 = 0x03u8
+const SRTP_LABEL_RTCP_AUTH: U8 = 0x04u8
+const SRTP_LABEL_RTCP_SALT: U8 = 0x05u8
+
+/// RFC 3711 §4.3.1 AES-128-CM key derivation function (with `kdr = 0`, `r = 0`).
+pub fun DeriveSrtpSessionKey(
+	masterKey: Slice[U8],
+	masterSalt: Slice[U8],
+	label: U8,
+	outLen: I64,
+) -> List[U8] ! WebRtcError {
+	if masterKey.Len() != 16 {
+		return .Err(NewWebRtcError(.InvalidInput, "srtp: master key must be 16 bytes"))
+	}
+	if masterSalt.Len() != 12 && masterSalt.Len() != 14 {
+		return .Err(NewWebRtcError(.InvalidInput, "srtp: master salt must be 12 or 14 bytes"))
+	}
+	let aes = try Aes128Key.New(masterKey)
+	var x: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < masterSalt.Len() {
+		x[i] = masterSalt[i]
+		i += 1
+	}
+	// RFC 3711 §4.3.1 / RFC 7714 §12: key_id = label || r (6 zero bytes), XORed at offset 7.
+	x[7] ^= label
+	let zeros = MakeZeroBytes(outLen)
+	let out = MakeZeroBytes(outLen)
+	aes.CtrXor(x, zeros.AsSlice(), out.AsSlice())
+	.Ok(out)
+}
+
+/// 64-packet sliding anti-replay window for SRTP (48-bit index) and SRTCP (31-bit index).
+pub struct SrtpReplayWindow {
+	pub initialized: Bool
+	pub highestIndex: U64
+	pub bitmap: U64
+}
+
+def SrtpReplayWindow {
+	pub fun New() -> SrtpReplayWindow {
+		SrtpReplayWindow{ initialized: false; highestIndex: 0u64; bitmap: 0u64 }
+	}
+
+	/// Returns true if `idx` has not been seen and is not older than 64 packets behind `highestIndex`.
+	@Inline
+	pub fun Check(self, idx: U64) -> Bool {
+		if !self.initialized || idx > self.highestIndex {
+			return true
+		}
+		let diff = self.highestIndex - idx
+		if diff >= 64u64 {
+			return false
+		}
+		((self.bitmap >> diff) & 1u64) == 0u64
+	}
+
+	/// Updates the replay window after authentication succeeds.
+	@Inline
+	pub fun Accept(var self, idx: U64) {
+		if !self.initialized {
+			self.initialized = true
+			self.highestIndex = idx
+			self.bitmap = 1u64
+			return
+		}
+		if idx > self.highestIndex {
+			let shift = idx - self.highestIndex
+			self.bitmap = if shift >= 64u64 {
+				1u64
+			} else {
+				(self.bitmap << shift) | 1u64
+			}
+			self.highestIndex = idx
+			return
+		}
+		let diff = self.highestIndex - idx
+		if diff < 64u64 {
+			self.bitmap = self.bitmap | (1u64 << diff)
+		}
+	}
+}
+
+/// Result of RFC 3711 Appendix A packet index estimation.
+pub struct SrtpIndexEstimate {
+	pub index48: U64
+	pub roc: U32
+}
+
+/// RFC 3711 §3.3.1 / Appendix A packet index estimation handling `0xFFFF -> 0x0000` ROC wraparound
+/// and out-of-order arrivals across the wrap boundary.
+@Inline
+pub fun EstimateSrtpIndex(roc: U32, sL: U16, seq: U16) -> SrtpIndexEstimate {
+	var v = roc
+	if sL < 32768u16 {
+		if seq as I64 - sL as I64 > 32768 && roc > 0u32 {
+			v = roc - 1u32
+		}
+	} else if sL as I64 - seq as I64 > 32768 {
+		v = roc + 1u32
+	}
+	let idx = ((v as U64) << 16u64) | (seq as U64)
+	SrtpIndexEstimate{ index48: idx; roc: v }
+}
+
+/// Computes the exact RTP header length (including CSRC list and RFC 3550 header extension).
+@Inline
+pub fun ComputeRtpHeaderLen(pkt: Slice[U8]) -> I64 ! WebRtcError {
+	let n = pkt.Len()
+	if n < 12 {
+		return .Err(NewWebRtcError(.TruncatedPacket, "srtp: RTP packet shorter than 12 bytes"))
+	}
+	let b0 = pkt[0]
+	if ((b0 >> 6u8) & 0x03u8) != 2u8 {
+		return .Err(NewWebRtcError(.InvalidVersion, "srtp: RTP version must be 2"))
+	}
+	// Fast path: standard 12-byte header with no CSRC and no extension.
+	if (b0 & 0x1Fu8) == 0u8 {
+		return .Ok(12)
+	}
+	let cc = (b0 & 0x0Fu8) as I64
+	let hasExt = ((b0 >> 4u8) & 0x01u8) != 0u8
+	var hdrLen = 12 + cc * 4
+	if !HasBytes(n, 0, hdrLen) {
+		return .Err(NewWebRtcError(.TruncatedPacket, "srtp: truncated RTP CSRC list"))
+	}
+	if hasExt {
+		if !HasBytes(n, hdrLen, 4) {
+			return .Err(NewWebRtcError(.TruncatedPacket, "srtp: truncated RTP extension header"))
+		}
+		let extBytes = ReadU16Be(pkt, hdrLen + 2) as I64 * 4
+		hdrLen += 4
+		if !HasBytes(n, hdrLen, extBytes) {
+			return .Err(NewWebRtcError(.TruncatedPacket, "srtp: truncated RTP extension body"))
+		}
+		hdrLen += extBytes
+	}
+	.Ok(hdrLen)
+}
+
+/// RFC 7714 §8.1 12-byte GCM IV construction: `salt XOR (0x0000 || ssrc_be32 || index_be48)`.
+@Inline
+fun BuildSrtpGcmIv(salt: Array[U8, 12], ssrc: U32, index48: U64) -> Array[U8, 12] {
+	var iv = salt
+	iv[2] ^= ((ssrc >> 24u32) & 0xFFu32) as U8
+	iv[3] ^= ((ssrc >> 16u32) & 0xFFu32) as U8
+	iv[4] ^= ((ssrc >> 8u32) & 0xFFu32) as U8
+	iv[5] ^= (ssrc & 0xFFu32) as U8
+	iv[6] ^= ((index48 >> 40u64) & 0xFFu64) as U8
+	iv[7] ^= ((index48 >> 32u64) & 0xFFu64) as U8
+	iv[8] ^= ((index48 >> 24u64) & 0xFFu64) as U8
+	iv[9] ^= ((index48 >> 16u64) & 0xFFu64) as U8
+	iv[10] ^= ((index48 >> 8u64) & 0xFFu64) as U8
+	iv[11] ^= (index48 & 0xFFu64) as U8
+	iv
+}
+
+/// RFC 3711 §4.1.1 16-byte AES-CM IV construction: `(salt << 16) XOR (ssrc << 64) XOR (index48 << 16)`.
+@Inline
+fun BuildSrtpCmIv(salt: Array[U8, 14], ssrc: U32, index48: U64) -> Array[U8, 16] {
+	[
+		salt[0],
+		salt[1],
+		salt[2],
+		salt[3],
+		salt[4] ^ (((ssrc >> 24u32) & 0xFFu32) as U8),
+		salt[5] ^ (((ssrc >> 16u32) & 0xFFu32) as U8),
+		salt[6] ^ (((ssrc >> 8u32) & 0xFFu32) as U8),
+		salt[7] ^ ((ssrc & 0xFFu32) as U8),
+		salt[8] ^ (((index48 >> 40u64) & 0xFFu64) as U8),
+		salt[9] ^ (((index48 >> 32u64) & 0xFFu64) as U8),
+		salt[10] ^ (((index48 >> 24u64) & 0xFFu64) as U8),
+		salt[11] ^ (((index48 >> 16u64) & 0xFFu64) as U8),
+		salt[12] ^ (((index48 >> 8u64) & 0xFFu64) as U8),
+		salt[13] ^ ((index48 & 0xFFu64) as U8),
+		0u8,
+		0u8,
+	]
+}
+
+/// RFC 7714 §9.1 12-byte SRTCP GCM IV construction: `salt XOR (0x0000 || ssrc_be32 || 0x0000 || index_be32)`.
+@Inline
+fun BuildSrtcpGcmIv(salt: Array[U8, 12], ssrc: U32, srtcpIndex: U32) -> Array[U8, 12] {
+	var iv = salt
+	iv[2] ^= ((ssrc >> 24u32) & 0xFFu32) as U8
+	iv[3] ^= ((ssrc >> 16u32) & 0xFFu32) as U8
+	iv[4] ^= ((ssrc >> 8u32) & 0xFFu32) as U8
+	iv[5] ^= (ssrc & 0xFFu32) as U8
+	iv[8] ^= ((srtcpIndex >> 24u32) & 0xFFu32) as U8
+	iv[9] ^= ((srtcpIndex >> 16u32) & 0xFFu32) as U8
+	iv[10] ^= ((srtcpIndex >> 8u32) & 0xFFu32) as U8
+	iv[11] ^= (srtcpIndex & 0xFFu32) as U8
+	iv
+}
+
+/// RFC 3711 §4.1.1 / §3.4 16-byte SRTCP AES-CM IV construction.
+@Inline
+fun BuildSrtcpCmIv(salt: Array[U8, 14], ssrc: U32, srtcpIndex: U32) -> Array[U8, 16] {
+	BuildSrtpCmIv(salt, ssrc, srtcpIndex as U64)
+}

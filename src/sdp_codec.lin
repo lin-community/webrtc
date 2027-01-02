@@ -1,0 +1,396 @@
+//! RFC 4566 / RFC 8829 SDP serializer and ICE-Lite Offer/Answer builder.
+
+@Inline
+fun AppendCrlf(buf: List[U8]) {
+	buf.Push(b'\r')
+	buf.Push(b'\n')
+}
+
+@Inline
+fun AppendKvLine(buf: List[U8], prefix: String, val: String) {
+	buf.AppendSlice(prefix.Bytes())
+	buf.AppendSlice(val.Bytes())
+	buf.Push(b'\r')
+	buf.Push(b'\n')
+}
+
+fun SerializeSdpMedia(out: List[U8], m: SdpMedia) {
+	out.AppendSlice("m=".Bytes())
+	out.AppendSlice(m.kind.Bytes())
+	out.Push(b' ')
+	AppendDecimalU64(out, m.port as U64)
+	out.Push(b' ')
+	out.AppendSlice(m.proto.Bytes())
+	var fi: I64 = 0
+	for fi < m.fmts.Len() {
+		out.Push(b' ')
+		out.AppendSlice(m.fmts[fi].Bytes())
+		fi += 1
+	}
+	AppendCrlf(out)
+	if m.connection.Len() > 0 {
+		AppendKvLine(out, "c=", m.connection)
+	}
+	if m.mid.Len() > 0 {
+		AppendKvLine(out, "a=mid:", m.mid)
+	}
+	if m.iceUfrag.Len() > 0 {
+		AppendKvLine(out, "a=ice-ufrag:", m.iceUfrag)
+	}
+	if m.icePwd.Len() > 0 {
+		AppendKvLine(out, "a=ice-pwd:", m.icePwd)
+	}
+	if m.iceOptions.Len() > 0 {
+		AppendKvLine(out, "a=ice-options:", m.iceOptions)
+	}
+	if m.fingerprintVal.Len() > 0 {
+		out.AppendSlice("a=fingerprint:".Bytes())
+		out.AppendSlice(m.fingerprintAlg.Bytes())
+		out.Push(b' ')
+		out.AppendSlice(m.fingerprintVal.Bytes())
+		AppendCrlf(out)
+	}
+	match m.setup {
+		.Some(st) => AppendKvLine(out, "a=setup:", st.ToAttr())
+		.None => {}
+	}
+	AppendKvLine(out, "a=", m.direction.ToAttr())
+	if m.rtcpMux {
+		out.AppendSlice("a=rtcp-mux\r\n".Bytes())
+	}
+	if m.rtcpRsize {
+		out.AppendSlice("a=rtcp-rsize\r\n".Bytes())
+	}
+	var ri: I64 = 0
+	for ri < m.rtpmaps.Len() {
+		let rm = m.rtpmaps[ri]
+		out.AppendSlice("a=rtpmap:".Bytes())
+		AppendDecimalU64(out, rm.payloadType as U64)
+		out.Push(b' ')
+		out.AppendSlice(rm.encoding.Bytes())
+		out.Push(b'/')
+		AppendDecimalU64(out, rm.clockRate as U64)
+		if rm.channels.Len() > 0 {
+			out.Push(b'/')
+			out.AppendSlice(rm.channels.Bytes())
+		}
+		AppendCrlf(out)
+		ri += 1
+	}
+	var pi: I64 = 0
+	for pi < m.fmtps.Len() {
+		let fm = m.fmtps[pi]
+		out.AppendSlice("a=fmtp:".Bytes())
+		AppendDecimalU64(out, fm.payloadType as U64)
+		out.Push(b' ')
+		out.AppendSlice(fm.params.Bytes())
+		AppendCrlf(out)
+		pi += 1
+	}
+	var fbi: I64 = 0
+	for fbi < m.rtcpFbs.Len() {
+		let fb = m.rtcpFbs[fbi]
+		out.AppendSlice("a=rtcp-fb:".Bytes())
+		out.AppendSlice(fb.payloadType.Bytes())
+		out.Push(b' ')
+		out.AppendSlice(fb.fbType.Bytes())
+		if fb.param.Len() > 0 {
+			out.Push(b' ')
+			out.AppendSlice(fb.param.Bytes())
+		}
+		AppendCrlf(out)
+		fbi += 1
+	}
+	var si: I64 = 0
+	for si < m.ssrcs.Len() {
+		let ss = m.ssrcs[si]
+		out.AppendSlice("a=ssrc:".Bytes())
+		AppendDecimalU64(out, ss.ssrc as U64)
+		out.Push(b' ')
+		out.AppendSlice(ss.attrName.Bytes())
+		if ss.attrValue.Len() > 0 {
+			out.Push(b':')
+			out.AppendSlice(ss.attrValue.Bytes())
+		}
+		AppendCrlf(out)
+		si += 1
+	}
+	var ci: I64 = 0
+	for ci < m.candidates.Len() {
+		AppendKvLine(out, "a=candidate:", m.candidates[ci])
+		ci += 1
+	}
+}
+
+/// Serializes an `SdpSession` to RFC 4566 CRLF-terminated SDP text.
+pub fun SerializeSdp(sess: SdpSession) -> String {
+	let estCap = 256 + sess.medias.Len() * 448
+	let out = List[U8].WithCapacity(if estCap > 1024 { estCap } else { 1024 })
+
+	out.AppendSlice("v=0\r\n".Bytes())
+	AppendKvLine(out, "o=", sess.origin)
+	AppendKvLine(out, "s=", sess.sessionName)
+	AppendKvLine(out, "t=", sess.timing)
+	if sess.iceLite {
+		out.AppendSlice("a=ice-lite\r\n".Bytes())
+	}
+	if sess.groupBundleMids.Len() > 0 {
+		out.AppendSlice("a=group:BUNDLE".Bytes())
+		var i: I64 = 0
+		for i < sess.groupBundleMids.Len() {
+			out.Push(b' ')
+			out.AppendSlice(sess.groupBundleMids[i].Bytes())
+			i += 1
+		}
+		AppendCrlf(out)
+	}
+	if sess.msidSemantic.Len() > 0 {
+		AppendKvLine(out, "a=msid-semantic: ", sess.msidSemantic)
+	}
+	if sess.iceUfrag.Len() > 0 {
+		AppendKvLine(out, "a=ice-ufrag:", sess.iceUfrag)
+	}
+	if sess.icePwd.Len() > 0 {
+		AppendKvLine(out, "a=ice-pwd:", sess.icePwd)
+	}
+	if sess.iceOptions.Len() > 0 {
+		AppendKvLine(out, "a=ice-options:", sess.iceOptions)
+	}
+	if sess.fingerprintVal.Len() > 0 {
+		out.AppendSlice("a=fingerprint:".Bytes())
+		out.AppendSlice(sess.fingerprintAlg.Bytes())
+		out.Push(b' ')
+		out.AppendSlice(sess.fingerprintVal.Bytes())
+		AppendCrlf(out)
+	}
+	match sess.setup {
+		.Some(st) => AppendKvLine(out, "a=setup:", st.ToAttr())
+		.None => {}
+	}
+
+	var mi: I64 = 0
+	for mi < sess.medias.Len() {
+		SerializeSdpMedia(out, sess.medias[mi])
+		mi += 1
+	}
+
+	String.FromBytes(out.AsSlice())
+}
+
+/// Configuration for generating an RFC-compliant ICE-Lite SDP Answer from a client Offer.
+pub struct SdpAnswerConfig {
+	pub sessionId: String
+	pub localUfrag: String
+	pub localPwd: String
+	pub fingerprintSha256: String
+	pub localCandidates: List[IceCandidate]
+	pub preferPassiveSetup: Bool
+	pub forcedDirection: ?SdpDirection
+	pub localSsrc: ?U32
+	pub localCname: String
+}
+
+fun FormatAnswerOrigin(sessionId: String) -> String {
+	let sidBytes = sessionId.Bytes()
+	if sidBytes.Len() <= 40 {
+		var buf: Array[U8, 64] = Array.Zero()
+		buf[0] = b'-'
+		buf[1] = b' '
+		var i: I64 = 0
+		for i < sidBytes.Len() {
+			buf[2 + i] = sidBytes[i]
+			i += 1
+		}
+		let suffix = " 2 IN IP4 127.0.0.1".Bytes()
+		let base = 2 + sidBytes.Len()
+		i = 0
+		for i < suffix.Len() {
+			buf[base + i] = suffix[i]
+			i += 1
+		}
+		return String.FromBytes(buf.AsSlice()[0..base + suffix.Len()])
+	}
+	let originBuf = List[U8].WithCapacity(24 + sidBytes.Len())
+	originBuf.AppendSlice("- ".Bytes())
+	originBuf.AppendSlice(sidBytes)
+	originBuf.AppendSlice(" 2 IN IP4 127.0.0.1".Bytes())
+	String.FromBytes(originBuf.AsSlice())
+}
+
+fun BuildAnswerMedia(
+	offer: SdpSession,
+	i: I64,
+	cfg: SdpAnswerConfig,
+	port: U16,
+	candStrings: List[String],
+	reuseCands: Bool,
+	var lastValidatedFp: String,
+) -> SdpMedia ! WebRtcError {
+	let om = offer.medias[i]
+	let remUfrag = offer.EffectiveIceUfrag(i)
+	let remPwd = offer.EffectiveIcePwd(i)
+	if remUfrag.Len() < 4 || remPwd.Len() < 22 {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: offer missing valid ice-ufrag or ice-pwd"))
+	}
+	let remFp = offer.EffectiveFingerprint(i)
+	if !EqAsciiIgnoreCase(remFp.alg, "sha-256") || remFp.value.Len() == 0 {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: offer missing required sha-256 fingerprint"))
+	}
+	if remFp.value != lastValidatedFp {
+		_ = try ParseSha256Fingerprint(remFp.value)
+		lastValidatedFp = remFp.value
+	}
+
+	let offerSetup = match offer.EffectiveSetup(i) {
+		.Some(st) => st
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: offer missing required a=setup attribute"))
+	}
+	let ansSetup = match offerSetup {
+		.ActPass => if cfg.preferPassiveSetup {
+			SdpSetup.Passive
+		} else {
+			SdpSetup.Active
+		}
+		.Active => SdpSetup.Passive
+		.Passive => SdpSetup.Active
+	}
+	let ansDir = match cfg.forcedDirection {
+		.Some(d) => d
+		.None => om.direction.Invert()
+	}
+	let mid = if om.mid.Len() > 0 {
+		om.mid
+	} else {
+		FormatI64(i)
+	}
+
+	let fmts: List[String] = if om.fmts.Len() > 0 {
+		let dst = List[String].WithCapacity(om.fmts.Len())
+		dst.AppendSlice(om.fmts.AsSlice())
+		dst
+	} else {
+		[]
+	}
+	let rtpmaps: List[SdpRtpMap] = if om.rtpmaps.Len() > 0 {
+		let dst = List[SdpRtpMap].WithCapacity(om.rtpmaps.Len())
+		dst.AppendSlice(om.rtpmaps.AsSlice())
+		dst
+	} else {
+		[]
+	}
+	let fmtps: List[SdpFmtp] = if om.fmtps.Len() > 0 {
+		let dst = List[SdpFmtp].WithCapacity(om.fmtps.Len())
+		dst.AppendSlice(om.fmtps.AsSlice())
+		dst
+	} else {
+		[]
+	}
+	let rtcpFbs: List[SdpRtcpFb] = if om.rtcpFbs.Len() > 0 {
+		let dst = List[SdpRtcpFb].WithCapacity(om.rtcpFbs.Len())
+		dst.AppendSlice(om.rtcpFbs.AsSlice())
+		dst
+	} else {
+		[]
+	}
+	let ssrcs: List[SdpSsrc] = match cfg.localSsrc {
+		.Some(ssrc) => if om.kind != "application" {
+			[
+				SdpSsrc{
+					ssrc: ssrc
+					attrName: "cname"
+					attrValue: if cfg.localCname.Len() > 0 {
+						cfg.localCname
+					} else {
+						"webrtc"
+					}
+				},
+			]
+		} else {
+			[]
+		}
+		.None => []
+	}
+	let cands: List[String] = if reuseCands {
+		candStrings
+	} else if candStrings.Len() > 0 {
+		let dst = List[String].WithCapacity(candStrings.Len())
+		dst.AppendSlice(candStrings.AsSlice())
+		dst
+	} else {
+		[]
+	}
+
+	.Ok(SdpMedia{
+		kind: om.kind
+		port: port
+		proto: om.proto
+		fmts: fmts
+		connection: "IN IP4 0.0.0.0"
+		mid: mid
+		iceUfrag: cfg.localUfrag
+		icePwd: cfg.localPwd
+		iceOptions: "trickle"
+		fingerprintAlg: "sha-256"
+		fingerprintVal: cfg.fingerprintSha256
+		setup: .Some(ansSetup)
+		direction: ansDir
+		rtcpMux: true
+		rtcpRsize: om.rtcpRsize
+		rtpmaps: rtpmaps
+		fmtps: fmtps
+		rtcpFbs: rtcpFbs
+		ssrcs: ssrcs
+		candidates: cands
+	})
+}
+
+/// Validates a client SDP Offer and builds an RFC-compliant ICE-Lite SDP Answer.
+pub fun BuildIceLiteAnswer(offer: SdpSession, cfg: SdpAnswerConfig) -> SdpSession ! WebRtcError {
+	let mediaCount = offer.medias.Len()
+	if mediaCount == 0 {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: offer must contain at least one m= section"))
+	}
+	if cfg.localUfrag.Len() < 4 || cfg.localPwd.Len() < 22 {
+		return .Err(NewWebRtcError(.InvalidInput, "sdp: answer local ice-ufrag/ice-pwd too short"))
+	}
+	_ = try ParseSha256Fingerprint(cfg.fingerprintSha256)
+
+	let ans = SdpSession{
+		version: 0
+		origin: FormatAnswerOrigin(cfg.sessionId)
+		sessionName: "-"
+		timing: "0 0"
+		iceLite: true
+		groupBundleMids: List[String].WithCapacity(mediaCount)
+		msidSemantic: "WMS"
+		iceUfrag: ""
+		icePwd: ""
+		iceOptions: ""
+		fingerprintAlg: ""
+		fingerprintVal: ""
+		setup: .None
+		medias: List[SdpMedia].WithCapacity(mediaCount)
+	}
+
+	let candStrings = List[String].WithCapacity(cfg.localCandidates.Len())
+	var ci0: I64 = 0
+	for ci0 < cfg.localCandidates.Len() {
+		candStrings.Push(cfg.localCandidates[ci0].ToSdpValue())
+		ci0 += 1
+	}
+	let port: U16 = if cfg.localCandidates.Len() > 0 {
+		cfg.localCandidates[0].addr.Port()
+	} else {
+		9u16
+	}
+
+	var lastValidatedFp = ""
+	var i: I64 = 0
+	for i < mediaCount {
+		let m = try BuildAnswerMedia(offer, i, cfg, port, candStrings, i == mediaCount - 1, var lastValidatedFp)
+		ans.groupBundleMids.Push(m.mid)
+		ans.medias.Push(m)
+		i += 1
+	}
+	.Ok(ans)
+}

@@ -1,0 +1,446 @@
+//! RFC 4566 / RFC 8829 strict SDP parser and attribute codecs.
+
+fun ParseSetupAttr(val: String) -> SdpSetup ! WebRtcError {
+	let v = TrimAscii(val)
+	if v == "actpass" {
+		return .Ok(.ActPass)
+	}
+	if v == "active" {
+		return .Ok(.Active)
+	}
+	if v == "passive" {
+		return .Ok(.Passive)
+	}
+	.Err(NewWebRtcError(.InvalidSdp, "sdp: invalid a=setup value"))
+}
+
+fun ParseRtpMapAttr(val: String) -> SdpRtpMap ! WebRtcError {
+	let sp = IndexByteFrom(val, b' ', 0)
+	if sp <= 0 || sp + 1 >= val.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=rtpmap"))
+	}
+	let ptVal = match ParseDecimalU64(val.Slice(0, sp), 127u64) {
+		.Some(v) => v as U8
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid payload type in a=rtpmap"))
+	}
+	let rest = val.Slice(sp + 1, val.Len())
+	let slash1 = IndexByteFrom(rest, b'/', 0)
+	if slash1 <= 0 || slash1 + 1 >= rest.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed encoding/clock in a=rtpmap"))
+	}
+	let enc = rest.Slice(0, slash1)
+	let after1 = rest.Slice(slash1 + 1, rest.Len())
+	let slash2 = IndexByteFrom(after1, b'/', 0)
+	var clockStr = after1
+	var channels = ""
+	if slash2 >= 0 {
+		clockStr = after1.Slice(0, slash2)
+		channels = after1.Slice(slash2 + 1, after1.Len())
+	}
+	let clockRate = match ParseDecimalU64(clockStr, 4294967295u64) {
+		.Some(v) => v as U32
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid clock rate in a=rtpmap"))
+	}
+	.Ok(SdpRtpMap{
+		payloadType: ptVal
+		encoding: enc
+		clockRate: clockRate
+		channels: channels
+	})
+}
+
+fun ParseFmtpAttr(val: String) -> SdpFmtp ! WebRtcError {
+	let sp = IndexByteFrom(val, b' ', 0)
+	if sp <= 0 || sp + 1 >= val.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=fmtp"))
+	}
+	let ptVal = match ParseDecimalU64(val.Slice(0, sp), 127u64) {
+		.Some(v) => v as U8
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid payload type in a=fmtp"))
+	}
+	.Ok(SdpFmtp{ payloadType: ptVal; params: TrimAscii(val.Slice(sp + 1, val.Len())) })
+}
+
+@Cold
+fun NormalizeMultiSpaceParam(s: String) -> String {
+	let parts = SplitSpaces(s)
+	let sb = List[U8].WithCapacity(s.Len())
+	var pi: I64 = 0
+	for pi < parts.Len() {
+		if pi > 0 {
+			sb.Push(b' ')
+		}
+		sb.AppendSlice(parts[pi].Bytes())
+		pi += 1
+	}
+	String.FromBytes(sb.AsSlice())
+}
+
+fun ParseRtcpFbAttr(val: String) -> SdpRtcpFb ! WebRtcError {
+	let bs = val.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+		i += 1
+	}
+	let p0Start = i
+	for i < n && bs[i] != b' ' && bs[i] != b'\t' {
+		i += 1
+	}
+	let p0End = i
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+		i += 1
+	}
+	let p1Start = i
+	for i < n && bs[i] != b' ' && bs[i] != b'\t' {
+		i += 1
+	}
+	let p1End = i
+	if p0End <= p0Start || p1End <= p1Start {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=rtcp-fb"))
+	}
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+		i += 1
+	}
+	var end = n
+	for end > i && (bs[end - 1] == b' ' || bs[end - 1] == b'\t') {
+		end -= 1
+	}
+	var param = ""
+	if i < end {
+		var hasDoubleSpace = false
+		var k = i
+		for k < end {
+			if bs[k] == b'\t' || (bs[k] == b' ' && k + 1 < end && (bs[k + 1] == b' ' || bs[k + 1] == b'\t')) {
+				hasDoubleSpace = true
+				break
+			}
+			k += 1
+		}
+		param = if !hasDoubleSpace {
+			val.Slice(i, end)
+		} else {
+			NormalizeMultiSpaceParam(val.Slice(i, end))
+		}
+	}
+	.Ok(SdpRtcpFb{
+		payloadType: val.Slice(p0Start, p0End)
+		fbType: val.Slice(p1Start, p1End)
+		param: param
+	})
+}
+
+fun ParseSsrcAttr(val: String) -> SdpSsrc ! WebRtcError {
+	let sp = IndexByteFrom(val, b' ', 0)
+	if sp <= 0 || sp + 1 >= val.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=ssrc"))
+	}
+	let ssrcVal = match ParseDecimalU64(val.Slice(0, sp), 4294967295u64) {
+		.Some(v) => v as U32
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid ssrc integer in a=ssrc"))
+	}
+	let rest = val.Slice(sp + 1, val.Len())
+	let colon = IndexByteFrom(rest, b':', 0)
+	if colon < 0 {
+		return .Ok(SdpSsrc{ ssrc: ssrcVal; attrName: rest; attrValue: "" })
+	}
+	.Ok(SdpSsrc{
+		ssrc: ssrcVal
+		attrName: rest.Slice(0, colon)
+		attrValue: rest.Slice(colon + 1, rest.Len())
+	})
+}
+
+fun ParseFingerprintAttrCached(val: String, var lastFp: String) -> SdpFingerprint ! WebRtcError {
+	let sp = IndexByteFrom(val, b' ', 0)
+	if sp <= 0 || sp + 1 >= val.Len() {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed a=fingerprint"))
+	}
+	let alg = TrimAscii(val.Slice(0, sp))
+	let fp = TrimAscii(val.Slice(sp + 1, val.Len()))
+	if EqAsciiIgnoreCase(alg, "sha-256") && fp != lastFp {
+		_ = try ParseSha256Fingerprint(fp)
+		lastFp = fp
+	}
+	.Ok(SdpFingerprint{ alg: alg; value: fp })
+}
+
+fun PushSpaceTokens(dst: List[String], s: String, maxLen: I64) -> Bool {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+			i += 1
+		}
+		let start = i
+		for i < n && bs[i] != b' ' && bs[i] != b'\t' {
+			i += 1
+		}
+		if i > start {
+			if maxLen > 0 && dst.Len() >= maxLen {
+				return false
+			}
+			dst.Push(s.Slice(start, i))
+		}
+	}
+	true
+}
+
+fun ParseSessionAttr(var sess: SdpSession, val: String, b0: U8, var lastFp: String) -> Unit ! WebRtcError {
+	let vLen = val.Len()
+	if b0 == b'i' {
+		if val == "ice-lite" {
+			sess.iceLite = true
+		} else if val.StartsWith("ice-ufrag:") {
+			sess.iceUfrag = TrimAscii(val.Slice(10, vLen))
+		} else if val.StartsWith("ice-pwd:") {
+			sess.icePwd = TrimAscii(val.Slice(8, vLen))
+		} else if val.StartsWith("ice-options:") {
+			sess.iceOptions = TrimAscii(val.Slice(12, vLen))
+		}
+		return .Ok(.())
+	}
+	if b0 == b'g' && val.StartsWith("group:BUNDLE ") {
+		_ = PushSpaceTokens(sess.groupBundleMids, val.Slice(13, vLen), 0)
+		return .Ok(.())
+	}
+	if b0 == b'm' && val.StartsWith("msid-semantic:") {
+		sess.msidSemantic = TrimAscii(val.Slice(14, vLen))
+		return .Ok(.())
+	}
+	if b0 == b'f' && val.StartsWith("fingerprint:") {
+		let fp = try ParseFingerprintAttrCached(val.Slice(12, vLen), var lastFp)
+		sess.fingerprintAlg = fp.alg
+		sess.fingerprintVal = fp.value
+		return .Ok(.())
+	}
+	if b0 == b's' && val.StartsWith("setup:") {
+		let st = try ParseSetupAttr(val.Slice(6, vLen))
+		sess.setup = .Some(st)
+	}
+	.Ok(.())
+}
+
+fun ParseMediaAttr(var sess: SdpSession, mIdx: I64, val: String, b0: U8, var lastFp: String) -> Unit ! WebRtcError {
+	let vLen = val.Len()
+	if b0 == b'r' {
+		if val == "rtcp-mux" {
+			sess.medias[mIdx].rtcpMux = true
+		} else if val == "rtcp-rsize" {
+			sess.medias[mIdx].rtcpRsize = true
+		} else if val == "recvonly" {
+			sess.medias[mIdx].direction = .RecvOnly
+		} else if val.StartsWith("rtpmap:") {
+			if sess.medias[mIdx].rtpmaps.Len() >= MAX_SDP_CODECS {
+				return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many a=rtpmap attributes"))
+			}
+			let rm = try ParseRtpMapAttr(val.Slice(7, vLen))
+			sess.medias[mIdx].rtpmaps.Push(rm)
+		} else if val.StartsWith("rtcp-fb:") {
+			if sess.medias[mIdx].rtcpFbs.Len() >= MAX_SDP_CODECS * 4 {
+				return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many a=rtcp-fb attributes"))
+			}
+			let fb = try ParseRtcpFbAttr(val.Slice(8, vLen))
+			sess.medias[mIdx].rtcpFbs.Push(fb)
+		}
+		return .Ok(.())
+	}
+	if b0 == b's' {
+		if val.StartsWith("ssrc:") {
+			let ss = try ParseSsrcAttr(val.Slice(5, vLen))
+			sess.medias[mIdx].ssrcs.Push(ss)
+		} else if val.StartsWith("setup:") {
+			let st = try ParseSetupAttr(val.Slice(6, vLen))
+			sess.medias[mIdx].setup = .Some(st)
+		} else if val == "sendonly" {
+			sess.medias[mIdx].direction = .SendOnly
+		} else if val == "sendrecv" {
+			sess.medias[mIdx].direction = .SendRecv
+		}
+		return .Ok(.())
+	}
+	if b0 == b'f' {
+		if val.StartsWith("fmtp:") {
+			if sess.medias[mIdx].fmtps.Len() >= MAX_SDP_CODECS {
+				return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many a=fmtp attributes"))
+			}
+			let fm = try ParseFmtpAttr(val.Slice(5, vLen))
+			sess.medias[mIdx].fmtps.Push(fm)
+		} else if val.StartsWith("fingerprint:") {
+			let fp = try ParseFingerprintAttrCached(val.Slice(12, vLen), var lastFp)
+			sess.medias[mIdx].fingerprintAlg = fp.alg
+			sess.medias[mIdx].fingerprintVal = fp.value
+		}
+		return .Ok(.())
+	}
+	if b0 == b'i' {
+		if val.StartsWith("ice-ufrag:") {
+			sess.medias[mIdx].iceUfrag = TrimAscii(val.Slice(10, vLen))
+		} else if val.StartsWith("ice-pwd:") {
+			sess.medias[mIdx].icePwd = TrimAscii(val.Slice(8, vLen))
+		} else if val.StartsWith("ice-options:") {
+			sess.medias[mIdx].iceOptions = TrimAscii(val.Slice(12, vLen))
+		} else if val == "inactive" {
+			sess.medias[mIdx].direction = .Inactive
+		}
+		return .Ok(.())
+	}
+	if b0 == b'm' && val.StartsWith("mid:") {
+		sess.medias[mIdx].mid = TrimAscii(val.Slice(4, vLen))
+		return .Ok(.())
+	}
+	if b0 == b'c' && val.StartsWith("candidate:") {
+		if sess.medias[mIdx].candidates.Len() >= MAX_SDP_CANDIDATES {
+			return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many a=candidate attributes"))
+		}
+		sess.medias[mIdx].candidates.Push(TrimAscii(val.Slice(10, vLen)))
+	}
+	.Ok(.())
+}
+
+fun ParseMediaLine(val: String) -> SdpMedia ! WebRtcError {
+	let bs = val.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+		i += 1
+	}
+	let kStart = i
+	for i < n && bs[i] != b' ' && bs[i] != b'\t' {
+		i += 1
+	}
+	let kind = val.Slice(kStart, i)
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+		i += 1
+	}
+	let pStart = i
+	for i < n && bs[i] != b' ' && bs[i] != b'\t' {
+		i += 1
+	}
+	let portStr = val.Slice(pStart, i)
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+		i += 1
+	}
+	let prStart = i
+	for i < n && bs[i] != b' ' && bs[i] != b'\t' {
+		i += 1
+	}
+	let proto = val.Slice(prStart, i)
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+		i += 1
+	}
+	if kind.Len() == 0 || portStr.Len() == 0 || proto.Len() == 0 || i >= n {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed m= line"))
+	}
+	if kind != "video" && kind != "audio" && kind != "application" {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: unsupported media kind"))
+	}
+	let port = match ParseDecimalU64(portStr, 65535u64) {
+		.Some(p) => p as U16
+		.None => return .Err(NewWebRtcError(.InvalidSdp, "sdp: invalid media port"))
+	}
+	let m = SdpMedia.New(kind, port, proto)
+	if !PushSpaceTokens(m.fmts, val.Slice(i, n), MAX_SDP_CODECS) {
+		return .Err(NewWebRtcError(.PacketTooLarge, "sdp: too many media formats"))
+	}
+	if m.fmts.Len() == 0 {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: malformed m= line"))
+	}
+	.Ok(m)
+}
+
+/// Strictly parses an RFC 4566 / RFC 8829 WebRTC SDP document.
+pub fun ParseSdp(raw: String) -> SdpSession ! WebRtcError {
+	let bs = raw.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: empty SDP document"))
+	}
+	if n > MAX_SDP_BYTES {
+		return .Err(NewWebRtcError(.PacketTooLarge, "sdp: document exceeds 64 KiB limit"))
+	}
+
+	var sess = SdpSession.New("", "")
+	var hasVersion = false
+	var hasOrigin = false
+	var hasSessionName = false
+	var inMedia = false
+	var lastFp = ""
+	var lineCount: I64 = 0
+	var pos: I64 = 0
+
+	for pos < n {
+		var end = pos
+		for end < n && bs[end] != b'\n' {
+			end += 1
+		}
+		var lineEnd = end
+		if lineEnd > pos && bs[lineEnd - 1] == b'\r' {
+			lineEnd -= 1
+		}
+		let lineLen = lineEnd - pos
+		let lineStart = pos
+		pos = if end < n { end + 1 } else { n }
+		if lineLen == 0 {
+			continue
+		}
+		lineCount += 1
+		if lineCount > MAX_SDP_LINES {
+			return .Err(NewWebRtcError(.PacketTooLarge, "sdp: exceeds maximum line count"))
+		}
+		if lineLen < 2 || bs[lineStart + 1] != b'=' {
+			return .Err(NewWebRtcError(.InvalidSdp, "sdp: line missing '<type>=' prefix"))
+		}
+
+		let typ = bs[lineStart]
+		let valStart = lineStart + 2
+		let val = raw.Slice(valStart, lineEnd)
+
+		if typ == b'a' {
+			if lineEnd == valStart {
+				continue
+			}
+			let b0 = bs[valStart]
+			if !inMedia {
+				try ParseSessionAttr(var sess, val, b0, var lastFp)
+			} else {
+				try ParseMediaAttr(var sess, sess.medias.Len() - 1, val, b0, var lastFp)
+			}
+		} else if typ == b'v' {
+			if hasVersion {
+				return .Err(NewWebRtcError(.InvalidSdp, "sdp: duplicate v= line"))
+			}
+			if val != "0" {
+				return .Err(NewWebRtcError(.InvalidVersion, "sdp: unsupported SDP version (expected v=0)"))
+			}
+			hasVersion = true
+			sess.version = 0
+		} else if typ == b'o' {
+			if val.Len() == 0 {
+				return .Err(NewWebRtcError(.InvalidSdp, "sdp: empty o= line"))
+			}
+			hasOrigin = true
+			sess.origin = val
+		} else if typ == b's' {
+			hasSessionName = true
+			sess.sessionName = val
+		} else if typ == b't' {
+			sess.timing = val
+		} else if typ == b'c' && inMedia {
+			sess.medias[sess.medias.Len() - 1].connection = val
+		} else if typ == b'm' {
+			if sess.medias.Len() >= MAX_SDP_MEDIAS {
+				return .Err(NewWebRtcError(.PacketTooLarge, "sdp: exceeds maximum media sections"))
+			}
+			let m = try ParseMediaLine(val)
+			sess.medias.Push(m)
+			inMedia = true
+		}
+	}
+
+	if !hasVersion || !hasOrigin || !hasSessionName {
+		return .Err(NewWebRtcError(.InvalidSdp, "sdp: missing mandatory v=, o=, or s= line"))
+	}
+	.Ok(sess)
+}

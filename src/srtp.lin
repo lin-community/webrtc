@@ -1,241 +1,7 @@
 //! RFC 3711 SRTP / SRTCP (`SRTP_AES128_CM_HMAC_SHA1_80`) and RFC 7714 AEAD
-//! SRTP / SRTCP (`SRTP_AEAD_AES_128_GCM`) with 48-bit packet index, ROC
-//! (Rollover Counter) tracking, and 64-packet sliding anti-replay windows.
+//! SRTP / SRTCP (`SRTP_AEAD_AES_128_GCM`) packet protection context.
 
 import std.crypto
-
-/// SRTP protection profile selector.
-pub enum SrtpProfile {
-	Aes128CmHmacSha1_80
-	AeadAes128Gcm
-}
-
-def SrtpProfile {
-	pub fun FromDtlsId(id: U16) -> SrtpProfile ! WebRtcError {
-		if id == SRTP_PROFILE_AEAD_AES_128_GCM {
-			return .Ok(.AeadAes128Gcm)
-		}
-		if id == SRTP_PROFILE_AES128_CM_HMAC_SHA1_80 {
-			return .Ok(.Aes128CmHmacSha1_80)
-		}
-		.Err(NewWebRtcError(.UnsupportedProfile, "srtp: unsupported DTLS use_srtp profile ID"))
-	}
-
-	pub fun ToDtlsId(self) -> U16 {
-		match self {
-			.AeadAes128Gcm => SRTP_PROFILE_AEAD_AES_128_GCM
-			.Aes128CmHmacSha1_80 => SRTP_PROFILE_AES128_CM_HMAC_SHA1_80
-		}
-	}
-
-	pub fun SaltLen(self) -> I64 {
-		match self {
-			.AeadAes128Gcm => 12
-			.Aes128CmHmacSha1_80 => 14
-		}
-	}
-}
-
-/// RFC 3711 §4.3.1 key derivation labels.
-const SRTP_LABEL_RTP_ENC: U8 = 0x00u8
-const SRTP_LABEL_RTP_AUTH: U8 = 0x01u8
-const SRTP_LABEL_RTP_SALT: U8 = 0x02u8
-const SRTP_LABEL_RTCP_ENC: U8 = 0x03u8
-const SRTP_LABEL_RTCP_AUTH: U8 = 0x04u8
-const SRTP_LABEL_RTCP_SALT: U8 = 0x05u8
-
-/// RFC 3711 §4.3.1 AES-128-CM key derivation function (with `kdr = 0`, `r = 0`).
-pub fun DeriveSrtpSessionKey(
-	masterKey: Slice[U8],
-	masterSalt: Slice[U8],
-	label: U8,
-	outLen: I64,
-) -> List[U8] ! WebRtcError {
-	if masterKey.Len() != 16 {
-		return .Err(NewWebRtcError(.InvalidInput, "srtp: master key must be 16 bytes"))
-	}
-	if masterSalt.Len() != 12 && masterSalt.Len() != 14 {
-		return .Err(NewWebRtcError(.InvalidInput, "srtp: master salt must be 12 or 14 bytes"))
-	}
-	let aes = try Aes128Key.New(masterKey)
-	var x: Array[U8, 16] = Array.Zero()
-	var i: I64 = 0
-	for i < masterSalt.Len() {
-		x[i] = masterSalt[i]
-		i += 1
-	}
-	// RFC 3711 §4.3.1: key_id = label || r (6 bytes zero), XORed into bytes 7..13 (aligned at bit 16..63 from right of 112-bit salt)
-	// For 14-byte salt: x[7] ^= label; for 12-byte salt (RFC 7714 §12): x[7] ^= label as well (salt padded to 14 bytes on right with 0x0000 -> 16-byte IV has bytes 14..15 = block counter).
-	x[7] ^= label
-	let zeros = MakeZeroBytes(outLen)
-	let out = MakeZeroBytes(outLen)
-	aes.CtrXor(x, zeros.AsSlice(), out.AsSlice())
-	.Ok(out)
-}
-
-/// 64-packet sliding anti-replay window for SRTP (48-bit index) and SRTCP (31-bit index).
-pub struct SrtpReplayWindow {
-	pub initialized: Bool
-	pub highestIndex: U64
-	pub bitmap: U64
-}
-
-def SrtpReplayWindow {
-	pub fun New() -> SrtpReplayWindow {
-		SrtpReplayWindow{ initialized: false; highestIndex: 0u64; bitmap: 0u64 }
-	}
-
-	/// Returns true if `idx` has not been seen and is not older than 64 packets behind `highestIndex`.
-	pub fun Check(self, idx: U64) -> Bool {
-		if !self.initialized {
-			return true
-		}
-		if idx > self.highestIndex {
-			return true
-		}
-		let diff = self.highestIndex - idx
-		if diff >= 64u64 {
-			return false
-		}
-		((self.bitmap >> diff) & 1u64) == 0u64
-	}
-
-	/// Updates the replay window after authentication succeeds.
-	pub fun Accept(var self, idx: U64) {
-		if !self.initialized {
-			self.initialized = true
-			self.highestIndex = idx
-			self.bitmap = 1u64
-			return
-		}
-		if idx > self.highestIndex {
-			let shift = idx - self.highestIndex
-			if shift >= 64u64 {
-				self.bitmap = 1u64
-			} else {
-				self.bitmap = (self.bitmap << shift) | 1u64
-			}
-			self.highestIndex = idx
-		} else {
-			let diff = self.highestIndex - idx
-			if diff < 64u64 {
-				self.bitmap = self.bitmap | (1u64 << diff)
-			}
-		}
-	}
-}
-
-/// Result of RFC 3711 Appendix A packet index estimation.
-pub struct SrtpIndexEstimate {
-	pub index48: U64
-	pub roc: U32
-}
-
-/// RFC 3711 §3.3.1 / Appendix A packet index estimation handling `0xFFFF -> 0x0000` ROC wraparound
-/// and out-of-order arrivals across the wrap boundary.
-pub fun EstimateSrtpIndex(roc: U32, sL: U16, seq: U16) -> SrtpIndexEstimate {
-	var v = roc
-	if sL < 32768u16 {
-		if seq as I64 - sL as I64 > 32768 {
-			if roc > 0u32 {
-				v = roc - 1u32
-			}
-		}
-	} else {
-		if sL as I64 - seq as I64 > 32768 {
-			v = roc + 1u32
-		}
-	}
-	let idx = ((v as U64) << 16u64) | (seq as U64)
-	SrtpIndexEstimate{ index48: idx; roc: v }
-}
-
-/// Computes the exact RTP header length (including CSRC list and RFC 3550 header extension).
-pub fun ComputeRtpHeaderLen(pkt: Slice[U8]) -> I64 ! WebRtcError {
-	let n = pkt.Len()
-	if n < 12 {
-		return .Err(NewWebRtcError(.TruncatedPacket, "srtp: RTP packet shorter than 12 bytes"))
-	}
-	let ver = (pkt[0] >> 6u8) & 0x03u8
-	if ver != 2u8 {
-		return .Err(NewWebRtcError(.InvalidVersion, "srtp: RTP version must be 2"))
-	}
-	let cc = (pkt[0] & 0x0Fu8) as I64
-	let hasExt = ((pkt[0] >> 4u8) & 0x01u8) != 0u8
-	var hdrLen = 12 + cc * 4
-	if !HasBytes(n, 0, hdrLen) {
-		return .Err(NewWebRtcError(.TruncatedPacket, "srtp: truncated RTP CSRC list"))
-	}
-	if hasExt {
-		if !HasBytes(n, hdrLen, 4) {
-			return .Err(NewWebRtcError(.TruncatedPacket, "srtp: truncated RTP extension header"))
-		}
-		let extWords = ReadU16Be(pkt, hdrLen + 2) as I64
-		let extBytes = extWords * 4
-		hdrLen += 4
-		if !HasBytes(n, hdrLen, extBytes) {
-			return .Err(NewWebRtcError(.TruncatedPacket, "srtp: truncated RTP extension body"))
-		}
-		hdrLen += extBytes
-	}
-	.Ok(hdrLen)
-}
-
-/// RFC 7714 §8.1 12-byte GCM IV construction: `salt XOR (0x0000 || ssrc_be32 || index_be48)`.
-fun BuildSrtpGcmIv(salt: Array[U8, 12], ssrc: U32, index48: U64) -> Array[U8, 12] {
-	var iv = salt
-	iv[2] ^= ((ssrc >> 24u32) & 0xFFu32) as U8
-	iv[3] ^= ((ssrc >> 16u32) & 0xFFu32) as U8
-	iv[4] ^= ((ssrc >> 8u32) & 0xFFu32) as U8
-	iv[5] ^= (ssrc & 0xFFu32) as U8
-	iv[6] ^= ((index48 >> 40u64) & 0xFFu64) as U8
-	iv[7] ^= ((index48 >> 32u64) & 0xFFu64) as U8
-	iv[8] ^= ((index48 >> 24u64) & 0xFFu64) as U8
-	iv[9] ^= ((index48 >> 16u64) & 0xFFu64) as U8
-	iv[10] ^= ((index48 >> 8u64) & 0xFFu64) as U8
-	iv[11] ^= (index48 & 0xFFu64) as U8
-	iv
-}
-
-/// RFC 3711 §4.1.1 16-byte AES-CM IV construction: `(salt << 16) XOR (ssrc << 64) XOR (index48 << 16)`.
-fun BuildSrtpCmIv(salt: Array[U8, 14], ssrc: U32, index48: U64) -> Array[U8, 16] {
-	var iv: Array[U8, 16] = Array.Zero()
-	var i: I64 = 0
-	for i < 14 {
-		iv[i] = salt[i]
-		i += 1
-	}
-	iv[4] ^= ((ssrc >> 24u32) & 0xFFu32) as U8
-	iv[5] ^= ((ssrc >> 16u32) & 0xFFu32) as U8
-	iv[6] ^= ((ssrc >> 8u32) & 0xFFu32) as U8
-	iv[7] ^= (ssrc & 0xFFu32) as U8
-	iv[8] ^= ((index48 >> 40u64) & 0xFFu64) as U8
-	iv[9] ^= ((index48 >> 32u64) & 0xFFu64) as U8
-	iv[10] ^= ((index48 >> 24u64) & 0xFFu64) as U8
-	iv[11] ^= ((index48 >> 16u64) & 0xFFu64) as U8
-	iv[12] ^= ((index48 >> 8u64) & 0xFFu64) as U8
-	iv[13] ^= (index48 & 0xFFu64) as U8
-	iv
-}
-
-/// RFC 7714 §9.1 12-byte SRTCP GCM IV construction: `salt XOR (0x0000 || ssrc_be32 || 0x0000 || index_be32)`.
-fun BuildSrtcpGcmIv(salt: Array[U8, 12], ssrc: U32, srtcpIndex: U32) -> Array[U8, 12] {
-	var iv = salt
-	iv[2] ^= ((ssrc >> 24u32) & 0xFFu32) as U8
-	iv[3] ^= ((ssrc >> 16u32) & 0xFFu32) as U8
-	iv[4] ^= ((ssrc >> 8u32) & 0xFFu32) as U8
-	iv[5] ^= (ssrc & 0xFFu32) as U8
-	iv[8] ^= ((srtcpIndex >> 24u32) & 0xFFu32) as U8
-	iv[9] ^= ((srtcpIndex >> 16u32) & 0xFFu32) as U8
-	iv[10] ^= ((srtcpIndex >> 8u32) & 0xFFu32) as U8
-	iv[11] ^= (srtcpIndex & 0xFFu32) as U8
-	iv
-}
-
-/// RFC 3711 §4.1.1 / §3.4 16-byte SRTCP AES-CM IV construction.
-fun BuildSrtcpCmIv(salt: Array[U8, 14], ssrc: U32, srtcpIndex: U32) -> Array[U8, 16] {
-	BuildSrtpCmIv(salt, ssrc, srtcpIndex as U64)
-}
 
 /// SRTP / SRTCP cryptographic context supporting both `SRTP_AEAD_AES_128_GCM` (RFC 7714)
 /// and `SRTP_AES128_CM_HMAC_SHA1_80` (RFC 3711), with independent ROC & 64-packet replay windows.
@@ -367,11 +133,7 @@ def SrtpContext {
 		let ssrc = ReadU32Be(rtp, 8)
 		var index48: U64 = 0u64
 		var usedRoc = self.roc
-		if !self.rtpInitialized {
-			self.rtpInitialized = true
-			self.highestSeq = seq
-			index48 = ((self.roc as U64) << 16u64) | (seq as U64)
-		} else {
+		if self.rtpInitialized {
 			let est = EstimateSrtpIndex(self.roc, self.highestSeq, seq)
 			index48 = est.index48
 			usedRoc = est.roc
@@ -380,6 +142,10 @@ def SrtpContext {
 				self.roc = usedRoc
 				self.highestSeq = seq
 			}
+		} else {
+			self.rtpInitialized = true
+			self.highestSeq = seq
+			index48 = ((self.roc as U64) << 16u64) | (seq as U64)
 		}
 
 		let header = rtp[0..hdrLen]
@@ -429,10 +195,10 @@ def SrtpContext {
 		let hdrLen = try ComputeRtpHeaderLen(srtp)
 		let seq = ReadU16Be(srtp, 2)
 		let ssrc = ReadU32Be(srtp, 8)
-		let est = if !self.rtpInitialized {
-			SrtpIndexEstimate{ index48: ((self.roc as U64) << 16u64) | (seq as U64); roc: self.roc }
-		} else {
+		let est = if self.rtpInitialized {
 			EstimateSrtpIndex(self.roc, self.highestSeq, seq)
+		} else {
+			SrtpIndexEstimate{ index48: ((self.roc as U64) << 16u64) | (seq as U64); roc: self.roc }
 		}
 		let index48 = est.index48
 		let estRoc = est.roc
@@ -489,16 +255,16 @@ def SrtpContext {
 
 		// Authentication passed: now commit replay window and ROC state.
 		self.rtpReplay.Accept(index48)
-		if !self.rtpInitialized {
-			self.rtpInitialized = true
-			self.roc = estRoc
-			self.highestSeq = seq
-		} else {
+		if self.rtpInitialized {
 			let curHighest = ((self.roc as U64) << 16u64) | (self.highestSeq as U64)
 			if index48 > curHighest {
 				self.roc = estRoc
 				self.highestSeq = seq
 			}
+		} else {
+			self.rtpInitialized = true
+			self.roc = estRoc
+			self.highestSeq = seq
 		}
 		.Ok(.())
 	}
@@ -522,17 +288,26 @@ def SrtpContext {
 		let idx = self.srtcpSendIndex & 0x7FFFFFFFu32
 		self.srtcpSendIndex = idx + 1u32 & 0x7FFFFFFFu32
 		let eAndIndex = 0x80000000u32 | idx
-
 		let hdr = rtcp[0..8]
 		let body = rtcp[8..rtcp.Len()]
 
 		match self.profile {
 			.AeadAes128Gcm => {
-				// RFC 7714 §10: AAD = RTCP_header(8) || E_index(4); wire = hdr(8) || ct || tag(16) || E_index(4)
 				let iv = BuildSrtcpGcmIv(self.rtcpSalt12, ssrc, idx)
-				let aad = List[U8].WithCapacity(12)
-				aad.AppendSlice(hdr)
-				PushU32Be(aad, eAndIndex)
+				let aad: Array[U8, 12] = [
+					hdr[0],
+					hdr[1],
+					hdr[2],
+					hdr[3],
+					hdr[4],
+					hdr[5],
+					hdr[6],
+					hdr[7],
+					((eAndIndex >> 24u32) & 0xFFu32) as U8,
+					((eAndIndex >> 16u32) & 0xFFu32) as U8,
+					((eAndIndex >> 8u32) & 0xFFu32) as U8,
+					(eAndIndex & 0xFFu32) as U8,
+				]
 				let out = List[U8].WithCapacity(rtcp.Len() + 20)
 				out.AppendSlice(hdr)
 				match self.rtcpAesGcm.SealInto(out, iv.AsSlice(), body, aad.AsSlice()) {
@@ -543,19 +318,97 @@ def SrtpContext {
 				.Ok(out)
 			}
 			.Aes128CmHmacSha1_80 => {
-				// RFC 3711 §3.4: wire = hdr(8) || enc_body || E_index(4) || HMAC-SHA1-80(10)
 				let iv = BuildSrtcpCmIv(self.rtcpSalt14, ssrc, idx)
 				let out = List[U8].WithCapacity(rtcp.Len() + 14)
 				out.AppendSlice(hdr)
-				let encBody = MakeZeroBytes(body.Len())
-				self.rtcpAesCm.CtrXor(iv, body, encBody.AsSlice())
-				out.AppendSlice(encBody.AsSlice())
+				out.AppendSlice(body)
+				let outSl = out.AsSlice()
+				self.rtcpAesCm.CtrXor(iv, outSl[8..rtcp.Len()], outSl[8..rtcp.Len()])
 				PushU32Be(out, eAndIndex)
 				let mac = self.rtcpAuthHmac.Mac(out.AsSlice())
 				out.AppendSlice(mac.AsSlice()[0..10])
 				.Ok(out)
 			}
 		}
+	}
+
+	fun UnprotectRtcpGcm(var self, srtcp: Slice[U8], ssrc: U32, hdr: Slice[U8]) -> List[U8] ! WebRtcError {
+		if srtcp.Len() < 8 + 16 + 4 {
+			return .Err(NewWebRtcError(.TruncatedPacket, "srtcp: GCM packet too short"))
+		}
+		let eAndIndex = ReadU32Be(srtcp, srtcp.Len() - 4)
+		let encrypted = (eAndIndex & 0x80000000u32) != 0u32
+		let idx = eAndIndex & 0x7FFFFFFFu32
+		if !self.rtcpReplay.Check(idx as U64) {
+			return .Err(NewWebRtcError(.ReplayDetected, "srtcp: replayed SRTCP index"))
+		}
+		let iv = BuildSrtcpGcmIv(self.rtcpSalt12, ssrc, idx)
+		let ctAndTag = srtcp[8..srtcp.Len() - 4]
+		let out = List[U8].WithCapacity(srtcp.Len() - 20)
+		out.AppendSlice(hdr)
+		if encrypted {
+			let aad: Array[U8, 12] = [
+				hdr[0],
+				hdr[1],
+				hdr[2],
+				hdr[3],
+				hdr[4],
+				hdr[5],
+				hdr[6],
+				hdr[7],
+				((eAndIndex >> 24u32) & 0xFFu32) as U8,
+				((eAndIndex >> 16u32) & 0xFFu32) as U8,
+				((eAndIndex >> 8u32) & 0xFFu32) as U8,
+				(eAndIndex & 0xFFu32) as U8,
+			]
+			match self.rtcpAesGcm.OpenInto(out, iv.AsSlice(), ctAndTag, aad.AsSlice()) {
+				.Ok(_) => {}
+				.Err(_) => return .Err(NewWebRtcError(.AuthFailed, "srtcp: AES-GCM auth failed"))
+			}
+		} else {
+			let bodyLen = ctAndTag.Len() - 16
+			let aad = List[U8].WithCapacity(8 + bodyLen + 4)
+			aad.AppendSlice(hdr)
+			aad.AppendSlice(ctAndTag[0..bodyLen])
+			PushU32Be(aad, eAndIndex)
+			let tagOnly = ctAndTag[bodyLen..ctAndTag.Len()]
+			let emptyDst: List[U8] = []
+			match self.rtcpAesGcm.OpenInto(emptyDst, iv.AsSlice(), tagOnly, aad.AsSlice()) {
+				.Ok(_) => {}
+				.Err(_) => return .Err(NewWebRtcError(.AuthFailed, "srtcp: unencrypted AES-GCM auth failed"))
+			}
+			out.AppendSlice(ctAndTag[0..bodyLen])
+		}
+		self.rtcpReplay.Accept(idx as U64)
+		.Ok(out)
+	}
+
+	fun UnprotectRtcpCmHmac(var self, srtcp: Slice[U8], ssrc: U32, hdr: Slice[U8]) -> List[U8] ! WebRtcError {
+		if srtcp.Len() < 8 + 4 + 10 {
+			return .Err(NewWebRtcError(.TruncatedPacket, "srtcp: CM-HMAC packet too short"))
+		}
+		let authEnd = srtcp.Len() - 10
+		let eAndIndex = ReadU32Be(srtcp, authEnd - 4)
+		let encrypted = (eAndIndex & 0x80000000u32) != 0u32
+		let idx = eAndIndex & 0x7FFFFFFFu32
+		if !self.rtcpReplay.Check(idx as U64) {
+			return .Err(NewWebRtcError(.ReplayDetected, "srtcp: replayed SRTCP index"))
+		}
+		let expectedMac = self.rtcpAuthHmac.Mac(srtcp[0..authEnd])
+		if !crypto.ConstantTimeEq(expectedMac.AsSlice()[0..10], srtcp[authEnd..srtcp.Len()]) {
+			return .Err(NewWebRtcError(.AuthFailed, "srtcp: HMAC-SHA1-80 auth failed"))
+		}
+		let body = srtcp[8..authEnd - 4]
+		let out = List[U8].WithCapacity(8 + body.Len())
+		out.AppendSlice(hdr)
+		out.AppendSlice(body)
+		if encrypted {
+			let iv = BuildSrtcpCmIv(self.rtcpSalt14, ssrc, idx)
+			let outSl = out.AsSlice()
+			self.rtcpAesCm.CtrXor(iv, outSl[8..8 + body.Len()], outSl[8..8 + body.Len()])
+		}
+		self.rtcpReplay.Accept(idx as U64)
+		.Ok(out)
 	}
 
 	/// Authenticates, anti-replay checks, and decrypts an SRTCP packet.
@@ -568,76 +421,9 @@ def SrtpContext {
 		}
 		let ssrc = ReadU32Be(srtcp, 4)
 		let hdr = srtcp[0..8]
-
 		match self.profile {
-			.AeadAes128Gcm => {
-				if srtcp.Len() < 8 + 16 + 4 {
-					return .Err(NewWebRtcError(.TruncatedPacket, "srtcp: GCM packet too short"))
-				}
-				let eAndIndex = ReadU32Be(srtcp, srtcp.Len() - 4)
-				let encrypted = (eAndIndex & 0x80000000u32) != 0u32
-				let idx = eAndIndex & 0x7FFFFFFFu32
-				if !self.rtcpReplay.Check(idx as U64) {
-					return .Err(NewWebRtcError(.ReplayDetected, "srtcp: replayed SRTCP index"))
-				}
-				let iv = BuildSrtcpGcmIv(self.rtcpSalt12, ssrc, idx)
-				let ctAndTag = srtcp[8..srtcp.Len() - 4]
-				let out = List[U8].WithCapacity(srtcp.Len() - 20)
-				out.AppendSlice(hdr)
-				if encrypted {
-					let aad = List[U8].WithCapacity(12)
-					aad.AppendSlice(hdr)
-					PushU32Be(aad, eAndIndex)
-					match self.rtcpAesGcm.OpenInto(out, iv.AsSlice(), ctAndTag, aad.AsSlice()) {
-						.Ok(_) => {}
-						.Err(_) => return .Err(NewWebRtcError(.AuthFailed, "srtcp: AES-GCM auth failed"))
-					}
-				} else {
-					let bodyLen = ctAndTag.Len() - 16
-					let aad = List[U8].WithCapacity(8 + bodyLen + 4)
-					aad.AppendSlice(hdr)
-					aad.AppendSlice(ctAndTag[0..bodyLen])
-					PushU32Be(aad, eAndIndex)
-					let tagOnly = ctAndTag[bodyLen..ctAndTag.Len()]
-					let emptyDst: List[U8] = []
-					match self.rtcpAesGcm.OpenInto(emptyDst, iv.AsSlice(), tagOnly, aad.AsSlice()) {
-						.Ok(_) => {}
-						.Err(_) => return .Err(NewWebRtcError(.AuthFailed, "srtcp: unencrypted AES-GCM auth failed"))
-					}
-					out.AppendSlice(ctAndTag[0..bodyLen])
-				}
-				self.rtcpReplay.Accept(idx as U64)
-				.Ok(out)
-			}
-			.Aes128CmHmacSha1_80 => {
-				if srtcp.Len() < 8 + 4 + 10 {
-					return .Err(NewWebRtcError(.TruncatedPacket, "srtcp: CM-HMAC packet too short"))
-				}
-				let authEnd = srtcp.Len() - 10
-				let eAndIndex = ReadU32Be(srtcp, authEnd - 4)
-				let encrypted = (eAndIndex & 0x80000000u32) != 0u32
-				let idx = eAndIndex & 0x7FFFFFFFu32
-				if !self.rtcpReplay.Check(idx as U64) {
-					return .Err(NewWebRtcError(.ReplayDetected, "srtcp: replayed SRTCP index"))
-				}
-				let expectedMac = self.rtcpAuthHmac.Mac(srtcp[0..authEnd])
-				if !crypto.ConstantTimeEq(expectedMac.AsSlice()[0..10], srtcp[authEnd..srtcp.Len()]) {
-					return .Err(NewWebRtcError(.AuthFailed, "srtcp: HMAC-SHA1-80 auth failed"))
-				}
-				let body = srtcp[8..authEnd - 4]
-				let out = List[U8].WithCapacity(8 + body.Len())
-				out.AppendSlice(hdr)
-				if encrypted {
-					let iv = BuildSrtcpCmIv(self.rtcpSalt14, ssrc, idx)
-					let plain = MakeZeroBytes(body.Len())
-					self.rtcpAesCm.CtrXor(iv, body, plain.AsSlice())
-					out.AppendSlice(plain.AsSlice())
-				} else {
-					out.AppendSlice(body)
-				}
-				self.rtcpReplay.Accept(idx as U64)
-				.Ok(out)
-			}
+			.AeadAes128Gcm => self.UnprotectRtcpGcm(srtcp, ssrc, hdr)
+			.Aes128CmHmacSha1_80 => self.UnprotectRtcpCmHmac(srtcp, ssrc, hdr)
 		}
 	}
 }

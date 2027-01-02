@@ -32,6 +32,7 @@ pub struct WebRtcError {
 }
 
 def WebRtcError {
+	@Cold
 	pub fun New(kind: WebRtcErrorKind, message: String) -> WebRtcError {
 		WebRtcError{ kind: kind; message: message }
 	}
@@ -44,6 +45,7 @@ def WebRtcError: ToString {
 }
 
 /// Shorthand constructor for `WebRtcError`.
+@Cold
 pub fun NewWebRtcError(kind: WebRtcErrorKind, message: String) -> WebRtcError {
 	WebRtcError{ kind: kind; message: message }
 }
@@ -209,6 +211,42 @@ fun AppendDecimalU64(out: List[U8], v: U64) {
 	out.AppendSlice(digits.AsSlice()[pos..24])
 }
 
+/// Writes decimal ASCII representation of `v` into `dst` at `pos`, returning the new offset.
+@Inline
+fun WriteDecimalU64Slice(dst: Slice[U8], pos: I64, v: U64) -> I64 {
+	if v == 0u64 {
+		dst[pos] = b'0'
+		return pos + 1
+	}
+	var digits: Array[U8, 24] = Array.Zero()
+	var dPos: I64 = 24
+	var cur = v
+	for cur > 0u64 {
+		dPos -= 1
+		digits[dPos] = (b'0' as U64 + cur % 10u64) as U8
+		cur = cur / 10u64
+	}
+	var outPos = pos
+	var i = dPos
+	for i < 24 {
+		dst[outPos] = digits[i]
+		outPos += 1
+		i += 1
+	}
+	outPos
+}
+
+/// Copies `src` into `dst` starting at `pos`, returning the new offset.
+@Inline
+fun CopyIntoSlice(dst: Slice[U8], pos: I64, src: Slice[U8]) -> I64 {
+	var i: I64 = 0
+	for i < src.Len() {
+		dst[pos + i] = src[i]
+		i += 1
+	}
+	pos + src.Len()
+}
+
 /// Formats a `U64` as decimal ASCII.
 pub fun FormatU64(v: U64) -> String {
 	if v == 0u64 {
@@ -272,8 +310,17 @@ pub fun BytesToLowerHex(data: Slice[U8]) -> String {
 @Inline
 pub fun TrimAscii(s: String) -> String {
 	let bs = s.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return s
+	}
+	let first = bs[0]
+	let last = bs[n - 1]
+	if first > b' ' && last > b' ' {
+		return s
+	}
 	var start: I64 = 0
-	var end = bs.Len()
+	var end = n
 	for start < end {
 		let b = bs[start]
 		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {

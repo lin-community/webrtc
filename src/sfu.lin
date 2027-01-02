@@ -1,0 +1,272 @@
+//! 1-to-N WebRTC SFU track fanout router with per-subscriber SSRC rewriting,
+//! independent sequence numbering, SRTP encryption, and NACK/PLI/FIR feedback routing.
+
+/// Single protected SRTP packet routed to a specific SFU subscriber.
+pub struct SfuFanoutPacket {
+	pub subscriberId: String
+	pub srtpPacket: List[U8]
+}
+
+/// Per-subscriber SFU forwarding state with independent SSRC, sequence counter, and SRTP context.
+pub struct SfuSubscriber {
+	pub id: String
+	pub outSsrc: U32
+	pub nextSeq: U16
+	pub sendSrtp: SrtpContext
+	pub recvSrtp: SrtpContext
+	pub retxBuf: RtpRetransmitBuffer
+}
+
+/// Published media track in the SFU holding publisher SRTP state, keyframe feedback stats, and subscribers.
+pub struct SfuTrack {
+	pub trackId: String
+	pub publisherId: String
+	pub publisherSsrc: U32
+	pub recvSrtp: SrtpContext
+	pub sendSrtp: SrtpContext
+	pub retxBuf: RtpRetransmitBuffer
+	pub subscribers: List[SfuSubscriber]
+	pub pliRequestCount: I64
+	pub firRequestCount: I64
+	pub firSeqNr: U8
+}
+
+/// Outcome of handling a subscriber's RTCP feedback packet at the SFU.
+pub struct SfuRtcpAction {
+	pub retransmitSrtpPackets: List[List[U8]]
+	pub publisherFeedbackSrtcp: ?List[U8]
+}
+
+/// 1-to-N WebRTC SFU router managing publisher tracks and independent per-subscriber SRTP sessions.
+pub struct SfuRouter {
+	pub tracks: List[SfuTrack]
+}
+
+def SfuRouter {
+	pub fun New() -> SfuRouter {
+		SfuRouter{ tracks: [] }
+	}
+
+	fun FindTrackIndex(self, trackId: String) -> I64 {
+		var i: I64 = 0
+		for i < self.tracks.Len() {
+			if self.tracks[i].trackId == trackId {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun FindSubscriberIndex(self, tIdx: I64, subscriberId: String) -> I64 {
+		var si: I64 = 0
+		for si < self.tracks[tIdx].subscribers.Len() {
+			if self.tracks[tIdx].subscribers[si].id == subscriberId {
+				return si
+			}
+			si += 1
+		}
+		-1
+	}
+
+	/// Registers a publisher track with its decrypt (`recvSrtp`) and feedback (`sendSrtp`) SRTP contexts.
+	pub fun AddTrack(
+		var self,
+		trackId: String,
+		publisherId: String,
+		publisherSsrc: U32,
+		recvSrtp: SrtpContext,
+		sendSrtp: SrtpContext,
+	) -> Unit ! WebRtcError {
+		if self.FindTrackIndex(trackId) >= 0 {
+			return .Err(NewWebRtcError(.InvalidState, "sfu: track already exists"))
+		}
+		self.tracks.Push(SfuTrack{
+			trackId: trackId
+			publisherId: publisherId
+			publisherSsrc: publisherSsrc
+			recvSrtp: recvSrtp
+			sendSrtp: sendSrtp
+			retxBuf: RtpRetransmitBuffer.New(256)
+			subscribers: []
+			pliRequestCount: 0
+			firRequestCount: 0
+			firSeqNr: 0u8
+		})
+		.Ok(.())
+	}
+
+	/// Removes a publisher track and scrubs its SRTP contexts.
+	pub fun RemoveTrack(var self, trackId: String) -> Bool {
+		let idx = self.FindTrackIndex(trackId)
+		if idx < 0 {
+			return false
+		}
+		self.tracks[idx].recvSrtp.Zeroize()
+		self.tracks[idx].sendSrtp.Zeroize()
+		var si: I64 = 0
+		for si < self.tracks[idx].subscribers.Len() {
+			self.tracks[idx].subscribers[si].sendSrtp.Zeroize()
+			self.tracks[idx].subscribers[si].recvSrtp.Zeroize()
+			si += 1
+		}
+		let last = self.tracks.Len() - 1
+		if idx != last {
+			self.tracks[idx] = self.tracks[last]
+		}
+		_ = self.tracks.Pop()
+		true
+	}
+
+	/// Attaches a subscriber with its own independent SSRC and SRTP send/recv contexts to `trackId`.
+	pub fun AddSubscriber(
+		var self,
+		trackId: String,
+		subscriberId: String,
+		outSsrc: U32,
+		sendSrtp: SrtpContext,
+		recvSrtp: SrtpContext,
+	) -> Unit ! WebRtcError {
+		let tIdx = self.FindTrackIndex(trackId)
+		if tIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "sfu: track not found"))
+		}
+		self.tracks[tIdx].subscribers.Push(SfuSubscriber{
+			id: subscriberId
+			outSsrc: outSsrc
+			nextSeq: 1u16
+			sendSrtp: sendSrtp
+			recvSrtp: recvSrtp
+			retxBuf: RtpRetransmitBuffer.New(256)
+		})
+		.Ok(.())
+	}
+
+	/// Removes a subscriber from all tracks.
+	pub fun RemoveSubscriber(var self, subscriberId: String) -> Bool {
+		var removed = false
+		var ti: I64 = 0
+		for ti < self.tracks.Len() {
+			var si: I64 = 0
+			for si < self.tracks[ti].subscribers.Len() {
+				if self.tracks[ti].subscribers[si].id != subscriberId {
+					si += 1
+					continue
+				}
+				self.tracks[ti].subscribers[si].sendSrtp.Zeroize()
+				self.tracks[ti].subscribers[si].recvSrtp.Zeroize()
+				let last = self.tracks[ti].subscribers.Len() - 1
+				if si != last {
+					self.tracks[ti].subscribers[si] = self.tracks[ti].subscribers[last]
+				}
+				_ = self.tracks[ti].subscribers.Pop()
+				removed = true
+			}
+			ti += 1
+		}
+		removed
+	}
+
+	/// Unprotects an inbound publisher SRTP packet, caches it, and fans it out to all subscribers
+	/// with independent SSRC, sequence numbering, and per-subscriber SRTP encryption.
+	pub fun IngestPublisherSrtp(
+		var self,
+		trackId: String,
+		srtpPacket: Slice[U8],
+	) -> List[SfuFanoutPacket] ! WebRtcError {
+		let tIdx = self.FindTrackIndex(trackId)
+		if tIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "sfu: track not found"))
+		}
+		let plainRtp = try self.tracks[tIdx].recvSrtp.UnprotectRtp(srtpPacket)
+		let pubSeq = ReadU16Be(plainRtp.AsSlice(), 2)
+		self.tracks[tIdx].retxBuf.Store(pubSeq, plainRtp.AsSlice())
+
+		let subCount = self.tracks[tIdx].subscribers.Len()
+		let fanout = List[SfuFanoutPacket].WithCapacity(subCount)
+		let scratchRtp = CloneBytes(plainRtp.AsSlice())
+		let scratchSl = scratchRtp.AsSlice()
+		var si: I64 = 0
+		for si < subCount {
+			let subSeq = self.tracks[tIdx].subscribers[si].nextSeq
+			self.tracks[tIdx].subscribers[si].nextSeq = subSeq + 1u16
+			PutU16Be(scratchSl, 2, subSeq)
+			PutU32Be(scratchSl, 8, self.tracks[tIdx].subscribers[si].outSsrc)
+			self.tracks[tIdx].subscribers[si].retxBuf.Store(subSeq, scratchSl)
+			let protectedPkt = try self.tracks[tIdx].subscribers[si].sendSrtp.ProtectRtp(scratchSl)
+			fanout.Push(SfuFanoutPacket{
+				subscriberId: self.tracks[tIdx].subscribers[si].id
+				srtpPacket: protectedPkt
+			})
+			si += 1
+		}
+		.Ok(fanout)
+	}
+
+	/// Processes an inbound subscriber SRTCP feedback packet (NACK, PLI, or FIR):
+	/// - NACK: retransmits requested packets from the subscriber's retransmission ring buffer
+	/// - PLI / FIR: increments keyframe request counters and generates a protected SRTCP PLI/FIR for the publisher
+	pub fun HandleSubscriberSrtcp(
+		var self,
+		trackId: String,
+		subscriberId: String,
+		srtcpPacket: Slice[U8],
+	) -> SfuRtcpAction ! WebRtcError {
+		let tIdx = self.FindTrackIndex(trackId)
+		if tIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "sfu: track not found"))
+		}
+		let subIdx = self.FindSubscriberIndex(tIdx, subscriberId)
+		if subIdx < 0 {
+			return .Err(NewWebRtcError(.NotFound, "sfu: subscriber not found"))
+		}
+
+		let plainRtcp = try self.tracks[tIdx].subscribers[subIdx].recvSrtp.UnprotectRtcp(srtcpPacket)
+		if plainRtcp.Len() < 12 {
+			return .Err(NewWebRtcError(.TruncatedPacket, "sfu: RTCP feedback too short"))
+		}
+		let fmt = plainRtcp[0] & 0x1Fu8
+		let pt = plainRtcp[1]
+
+		if pt == RTCP_PT_RTPFB && fmt == RTCP_FMT_NACK {
+			let nack = try DecodeRtcpNack(plainRtcp.AsSlice())
+			let cached = self.tracks[tIdx].subscribers[subIdx].retxBuf.ResolveNack(nack)
+			let retxOut = List[List[U8]].WithCapacity(cached.Len())
+			var ci: I64 = 0
+			for ci < cached.Len() {
+				let prot = try self.tracks[tIdx].subscribers[subIdx].sendSrtp.ProtectRtp(cached[ci].AsSlice())
+				retxOut.Push(prot)
+				ci += 1
+			}
+			return .Ok(SfuRtcpAction{ retransmitSrtpPackets: retxOut; publisherFeedbackSrtcp: .None })
+		}
+
+		if pt == RTCP_PT_PSFB && fmt == RTCP_FMT_PLI {
+			_ = try DecodeRtcpPli(plainRtcp.AsSlice())
+			self.tracks[tIdx].pliRequestCount += 1
+			let pubPli = EncodeRtcpPli(RtcpPli{ senderSsrc: 1u32; mediaSsrc: self.tracks[tIdx].publisherSsrc })
+			let protPub = try self.tracks[tIdx].sendSrtp.ProtectRtcp(pubPli.AsSlice())
+			return .Ok(SfuRtcpAction{ retransmitSrtpPackets: []; publisherFeedbackSrtcp: .Some(protPub) })
+		}
+
+		if pt == RTCP_PT_PSFB && fmt == RTCP_FMT_FIR {
+			_ = try DecodeRtcpFir(plainRtcp.AsSlice())
+			self.tracks[tIdx].firRequestCount += 1
+			self.tracks[tIdx].firSeqNr = self.tracks[tIdx].firSeqNr + 1u8
+			let pubFir = try EncodeRtcpFir(RtcpFir{
+				senderSsrc: 1u32
+				mediaSsrc: self.tracks[tIdx].publisherSsrc
+				entries: [
+					FirEntry{
+						ssrc: self.tracks[tIdx].publisherSsrc
+						seqNr: self.tracks[tIdx].firSeqNr
+					},
+				]
+			})
+			let protPub = try self.tracks[tIdx].sendSrtp.ProtectRtcp(pubFir.AsSlice())
+			return .Ok(SfuRtcpAction{ retransmitSrtpPackets: []; publisherFeedbackSrtcp: .Some(protPub) })
+		}
+
+		.Ok(SfuRtcpAction{ retransmitSrtpPackets: []; publisherFeedbackSrtcp: .None })
+	}
+}

@@ -1,0 +1,326 @@
+//! DTLS 1.2 / 1.3 record header codec, 64-packet sliding anti-replay window,
+//! and bounded out-of-order handshake fragment reassembler (RFC 6347 / RFC 9147).
+
+/// DTLS record content types (RFC 6347 / RFC 9147).
+pub const DTLS_CT_CHANGE_CIPHER_SPEC: U8 = 20u8
+pub const DTLS_CT_ALERT: U8 = 21u8
+pub const DTLS_CT_HANDSHAKE: U8 = 22u8
+pub const DTLS_CT_APPLICATION_DATA: U8 = 23u8
+
+/// DTLS protocol wire versions.
+pub const DTLS_VERSION_1_0: U16 = 0xFEFFu16
+pub const DTLS_VERSION_1_2: U16 = 0xFEFDu16
+pub const DTLS_VERSION_1_3: U16 = 0xFEFCu16
+
+/// DTLS handshake message types.
+pub const DTLS_HS_CLIENT_HELLO: U8 = 1u8
+pub const DTLS_HS_SERVER_HELLO: U8 = 2u8
+pub const DTLS_HS_HELLO_VERIFY_REQUEST: U8 = 3u8
+pub const DTLS_HS_CERTIFICATE: U8 = 11u8
+pub const DTLS_HS_SERVER_KEY_EXCHANGE: U8 = 12u8
+pub const DTLS_HS_SERVER_HELLO_DONE: U8 = 14u8
+pub const DTLS_HS_CLIENT_KEY_EXCHANGE: U8 = 16u8
+pub const DTLS_HS_FINISHED: U8 = 20u8
+
+/// RFC 5764 `use_srtp` extension identifier and SRTP protection profiles.
+pub const DTLS_EXT_USE_SRTP: U16 = 0x000Eu16
+pub const SRTP_PROFILE_AES128_CM_HMAC_SHA1_80: U16 = 0x0001u16
+pub const SRTP_PROFILE_AEAD_AES_128_GCM: U16 = 0x0007u16
+
+/// Fixed DTLS record and handshake header sizes.
+pub const DTLS_RECORD_HEADER_LEN: I64 = 13
+pub const DTLS_HANDSHAKE_HEADER_LEN: I64 = 12
+
+/// Hard upper bounds against fragment / record memory exhaustion.
+pub const MAX_DTLS_RECORD_LEN: I64 = 16384
+pub const MAX_DTLS_HANDSHAKE_LEN: I64 = 16384
+
+/// RFC 7983 demultiplexing predicate identifying DTLS datagrams (`first byte in 20..=63`).
+@Inline
+pub fun IsDtlsPacket(data: Slice[U8]) -> Bool {
+	data.Len() >= DTLS_RECORD_HEADER_LEN && data[0] >= 20u8 && data[0] <= 63u8
+}
+
+// --- DTLS Record Header Codec ---
+
+/// Parsed 13-byte DTLS record header.
+pub struct DtlsRecordHeader {
+	pub contentType: U8
+	pub version: U16
+	pub epoch: U16
+	pub seq: U64
+	pub length: U16
+}
+
+/// Encodes a DTLS record (`13-byte header || payload`).
+pub fun EncodeDtlsRecord(hdr: DtlsRecordHeader, payload: Slice[U8]) -> List[U8] ! WebRtcError {
+	if payload.Len() > MAX_DTLS_RECORD_LEN {
+		return .Err(NewWebRtcError(.PacketTooLarge, "dtls: record payload exceeds 16 KiB"))
+	}
+	if hdr.seq > 0xFFFFFFFFFFFFu64 {
+		return .Err(NewWebRtcError(.InvalidInput, "dtls: 48-bit sequence number overflow"))
+	}
+	let out = List[U8].WithCapacity(DTLS_RECORD_HEADER_LEN + payload.Len())
+	out.Push(hdr.contentType)
+	PushU16Be(out, hdr.version)
+	PushU16Be(out, hdr.epoch)
+	PushU48Be(out, hdr.seq)
+	PushU16Be(out, payload.Len() as U16)
+	out.AppendSlice(payload)
+	.Ok(out)
+}
+
+/// Decoded DTLS record result.
+pub struct DecodedDtlsRecord {
+	pub header: DtlsRecordHeader
+	pub payload: Slice[U8]
+	pub consumed: I64
+}
+
+/// Decodes a single DTLS record header and returns header, payload slice, and total record bytes.
+pub fun DecodeDtlsRecord(buf: Slice[U8]) -> DecodedDtlsRecord ! WebRtcError {
+	let n = buf.Len()
+	if n < DTLS_RECORD_HEADER_LEN {
+		return .Err(NewWebRtcError(.TruncatedPacket, "dtls: truncated record header"))
+	}
+	let ct = buf[0]
+	if ct < DTLS_CT_CHANGE_CIPHER_SPEC || ct > DTLS_CT_APPLICATION_DATA {
+		return .Err(NewWebRtcError(.InvalidInput, "dtls: unknown record content type"))
+	}
+	let ver = ReadU16Be(buf, 1)
+	if ver != DTLS_VERSION_1_2 && ver != DTLS_VERSION_1_0 && ver != DTLS_VERSION_1_3 {
+		return .Err(NewWebRtcError(.InvalidVersion, "dtls: unsupported DTLS record version"))
+	}
+	let epoch = ReadU16Be(buf, 3)
+	let seq = ReadU48Be(buf, 5)
+	let length = ReadU16Be(buf, 11) as I64
+	if length > MAX_DTLS_RECORD_LEN {
+		return .Err(NewWebRtcError(.PacketTooLarge, "dtls: record length exceeds 16 KiB"))
+	}
+	if !HasBytes(n, DTLS_RECORD_HEADER_LEN, length) {
+		return .Err(NewWebRtcError(.TruncatedPacket, "dtls: truncated record payload"))
+	}
+	let hdr = DtlsRecordHeader{
+		contentType: ct
+		version: ver
+		epoch: epoch
+		seq: seq
+		length: length as U16
+	}
+	let pay = buf[DTLS_RECORD_HEADER_LEN..DTLS_RECORD_HEADER_LEN + length]
+	.Ok(DecodedDtlsRecord{ header: hdr; payload: pay; consumed: DTLS_RECORD_HEADER_LEN + length })
+}
+
+// --- 64-Packet Anti-Replay Window (RFC 6347 §4.1.2.6) ---
+
+/// 64-packet sliding anti-replay window for DTLS records (and reusable per epoch).
+pub struct DtlsReplayWindow {
+	pub initialized: Bool
+	pub highestSeq: U64
+	pub bitmap: U64
+}
+
+def DtlsReplayWindow {
+	pub fun New() -> DtlsReplayWindow {
+		DtlsReplayWindow{ initialized: false; highestSeq: 0u64; bitmap: 0u64 }
+	}
+
+	/// Checks whether `seq` is fresh (not already seen and within the 64-packet window).
+	@Inline
+	pub fun Check(self, seq: U64) -> Bool {
+		if !self.initialized || seq > self.highestSeq {
+			return true
+		}
+		let diff = self.highestSeq - seq
+		if diff >= 64u64 {
+			return false
+		}
+		((self.bitmap >> diff) & 1u64) == 0u64
+	}
+
+	/// Marks `seq` as accepted (call ONLY after MAC/AEAD verification succeeds!).
+	@Inline
+	pub fun Accept(var self, seq: U64) {
+		if !self.initialized {
+			self.initialized = true
+			self.highestSeq = seq
+			self.bitmap = 1u64
+			return
+		}
+		if seq > self.highestSeq {
+			let shift = seq - self.highestSeq
+			self.bitmap = if shift >= 64u64 {
+				1u64
+			} else {
+				(self.bitmap << shift) | 1u64
+			}
+			self.highestSeq = seq
+			return
+		}
+		let diff = self.highestSeq - seq
+		if diff < 64u64 {
+			self.bitmap = self.bitmap | (1u64 << diff)
+		}
+	}
+}
+
+// --- Handshake Fragment Header & Reassembler ---
+
+/// Parsed 12-byte RFC 6347 DTLS handshake message header.
+pub struct DtlsHandshakeHeader {
+	pub msgType: U8
+	pub length: U32
+	pub messageSeq: U16
+	pub fragmentOffset: U32
+	pub fragmentLength: U32
+}
+
+/// Encodes a DTLS handshake fragment (`12-byte header || fragmentBody`).
+pub fun EncodeDtlsHandshakeFragment(hdr: DtlsHandshakeHeader, body: Slice[U8]) -> List[U8] ! WebRtcError {
+	if body.Len() != hdr.fragmentLength as I64 {
+		return .Err(NewWebRtcError(.InvalidInput, "dtls: handshake fragment length mismatch"))
+	}
+	if hdr.length as I64 > MAX_DTLS_HANDSHAKE_LEN {
+		return .Err(NewWebRtcError(.PacketTooLarge, "dtls: handshake message exceeds 16 KiB"))
+	}
+	let out = List[U8].WithCapacity(DTLS_HANDSHAKE_HEADER_LEN + body.Len())
+	out.Push(hdr.msgType)
+	PushU24Be(out, hdr.length)
+	PushU16Be(out, hdr.messageSeq)
+	PushU24Be(out, hdr.fragmentOffset)
+	PushU24Be(out, hdr.fragmentLength)
+	out.AppendSlice(body)
+	.Ok(out)
+}
+
+/// Decoded DTLS handshake fragment.
+pub struct DecodedDtlsHandshakeFragment {
+	pub header: DtlsHandshakeHeader
+	pub body: Slice[U8]
+}
+
+/// Complete reassembled DTLS handshake message.
+pub struct ReassembledDtlsHandshake {
+	pub msgType: U8
+	pub messageSeq: U16
+	pub body: List[U8]
+}
+
+/// Decodes a single DTLS handshake fragment from `buf`.
+pub fun DecodeDtlsHandshakeFragment(buf: Slice[U8]) -> DecodedDtlsHandshakeFragment ! WebRtcError {
+	let n = buf.Len()
+	if n < DTLS_HANDSHAKE_HEADER_LEN {
+		return .Err(NewWebRtcError(.TruncatedPacket, "dtls: truncated handshake header"))
+	}
+	let msgType = buf[0]
+	let length = ReadU24Be(buf, 1)
+	let msgSeq = ReadU16Be(buf, 4)
+	let fragOff = ReadU24Be(buf, 6)
+	let fragLen = ReadU24Be(buf, 9)
+	if length as I64 > MAX_DTLS_HANDSHAKE_LEN {
+		return .Err(NewWebRtcError(.PacketTooLarge, "dtls: handshake total length exceeds 16 KiB"))
+	}
+	if !HasBytes(length as I64, fragOff as I64, fragLen as I64) {
+		return .Err(NewWebRtcError(.InvalidInput, "dtls: handshake fragment bounds exceed message length"))
+	}
+	if !HasBytes(n, DTLS_HANDSHAKE_HEADER_LEN, fragLen as I64) {
+		return .Err(NewWebRtcError(.TruncatedPacket, "dtls: truncated handshake fragment payload"))
+	}
+	let hdr = DtlsHandshakeHeader{
+		msgType: msgType
+		length: length
+		messageSeq: msgSeq
+		fragmentOffset: fragOff
+		fragmentLength: fragLen
+	}
+	.Ok(DecodedDtlsHandshakeFragment{
+		header: hdr
+		body: buf[DTLS_HANDSHAKE_HEADER_LEN..DTLS_HANDSHAKE_HEADER_LEN + fragLen as I64]
+	})
+}
+
+/// Bounded out-of-order DTLS handshake message fragment reassembler.
+pub struct DtlsFragmentReassembler {
+	pub active: Bool
+	pub msgType: U8
+	pub messageSeq: U16
+	pub totalLen: I64
+	pub receivedCount: I64
+	pub data: List[U8]
+	pub mask: List[U8]
+}
+
+def DtlsFragmentReassembler {
+	pub fun New() -> DtlsFragmentReassembler {
+		DtlsFragmentReassembler{
+			active: false
+			msgType: 0u8
+			messageSeq: 0u16
+			totalLen: 0
+			receivedCount: 0
+			data: []
+			mask: []
+		}
+	}
+
+	pub fun Reset(var self) {
+		self.active = false
+		self.msgType = 0u8
+		self.messageSeq = 0u16
+		self.totalLen = 0
+		self.receivedCount = 0
+		self.data = []
+		self.mask = []
+	}
+
+	/// Feeds a fragment; returns `.Some(ReassembledDtlsHandshake)` once complete.
+	pub fun Feed(var self, rawFrag: Slice[U8]) -> ?ReassembledDtlsHandshake ! WebRtcError {
+		let decoded = try DecodeDtlsHandshakeFragment(rawFrag)
+		let hdr = decoded.header
+		let body = decoded.body
+		let total = hdr.length as I64
+
+		// Fast path: unfragmented single-packet handshake message.
+		if hdr.fragmentOffset == 0u32 && hdr.fragmentLength == hdr.length {
+			self.Reset()
+			return .Ok(.Some(ReassembledDtlsHandshake{
+				msgType: hdr.msgType
+				messageSeq: hdr.messageSeq
+				body: CloneBytes(body)
+			}))
+		}
+
+		if !self.active || self.messageSeq != hdr.messageSeq {
+			self.active = true
+			self.msgType = hdr.msgType
+			self.messageSeq = hdr.messageSeq
+			self.totalLen = total
+			self.receivedCount = 0
+			self.data = MakeZeroBytes(total)
+			self.mask = MakeZeroBytes(total)
+		} else if self.msgType != hdr.msgType || self.totalLen != total {
+			return .Err(NewWebRtcError(.InvalidInput, "dtls: conflicting fragment metadata for messageSeq"))
+		}
+
+		let off = hdr.fragmentOffset as I64
+		var i: I64 = 0
+		for i < body.Len() {
+			let idx = off + i
+			if self.mask[idx] == 0u8 {
+				self.data[idx] = body[i]
+				self.mask[idx] = 1u8
+				self.receivedCount += 1
+			}
+			i += 1
+		}
+
+		if self.receivedCount == self.totalLen {
+			let finishedType = self.msgType
+			let finishedSeq = self.messageSeq
+			let finishedData = self.data
+			self.Reset()
+			return .Ok(.Some(ReassembledDtlsHandshake{ msgType: finishedType; messageSeq: finishedSeq; body: finishedData }))
+		}
+		.Ok(.None)
+	}
+}
